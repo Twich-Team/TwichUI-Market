@@ -133,14 +133,19 @@ def page_keys(db, snapshots, after, limit):
 def synchronize(market_id: MarketId,request: Request,cursor: str | None = Query(None,max_length=2048),
                 limit: int = Query(50,ge=1,le=100),user: User = Depends(identity),db: Session = Depends(session)):
     require_market(db,market_id)
+    state=decode_cursor(cursor,market_id) if cursor else {'v':1,'market':market_id,'base':0,'target':0,'after':[0,''],'done':True}
     with timing('watermark'):
-        # No lower observation IDs may commit after selecting this download's watermark.
-        if db.bind.dialect.name=='postgresql':
-            db.execute(text('SELECT pg_advisory_xact_lock(7140232)'))
-        state=decode_cursor(cursor,market_id) if cursor else {'v':1,'market':market_id,'base':0,'target':0,'after':[0,''],'done':True}
         if state['done']:
+            # Only a new watermark needs to coordinate with observation ID allocation.
+            can_advance = db.bind.dialect.name != 'postgresql' or db.scalar(
+                text('SELECT pg_try_advisory_xact_lock(7140232)'))
             latest=db.scalar(select(Observation).where(Observation.market_id==market_id).order_by(Observation.id.desc()).limit(1))
-            state={'v':1,'market':market_id,'base':state['target'],'target':latest.id if latest else 0,'after':[0,''],'done':False}
+            latest_id = latest.id if latest else 0
+            # A completed signed cursor can reuse its existing prefix while collection
+            # is busy, provided that no newly committed observation is already visible.
+            if not can_advance and (not state['target'] or state['target'] != latest_id):
+                raise HTTPException(503, 'Collection is publishing an observation; retry sync', headers={'Retry-After': '5'})
+            state={'v':1,'market':market_id,'base':state['target'],'target':latest_id,'after':[0,''],'done':False}
         # Ingest allocates observation IDs under the same lock. This prefix is
         # now pinned; later inserts have higher IDs. Release before expensive page
         # reads so continuous desktop downloads cannot starve scheduled collection.
