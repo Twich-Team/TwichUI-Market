@@ -33,6 +33,24 @@ def test_growth_reports_signed_observations_without_invented_history(owner,datab
     assert len(growth['samples'])==2
 
 
+def test_filesystem_cutover_hides_previous_disk_samples_only(database, monkeypatch):
+    first_on_new_disk = now().replace(minute=0, second=0, microsecond=0)
+    monkeypatch.setenv('DATABASE_FILESYSTEM_HISTORY_START', first_on_new_disk.isoformat())
+    with database.begin() as db:
+        db.add_all([
+            StorageMeasurement(sampled_at=first_on_new_disk-timedelta(hours=1), database_bytes=100,
+                               filesystem_available_bytes=40, retention_processed_rows=7),
+            StorageMeasurement(sampled_at=first_on_new_disk, database_bytes=110,
+                               filesystem_available_bytes=300, retention_processed_rows=9),
+        ])
+    with database() as db:
+        result = history(db)
+        assert [sample['filesystem_available_bytes'] for sample in result['samples']] == [None, 300]
+        assert [sample['retention_processed_rows'] for sample in result['samples']] == [7, 9]
+        assert result['delta_bytes'] == 10
+        assert db.scalar(select(func.min(StorageMeasurement.filesystem_available_bytes))) == 40
+
+
 def test_competing_sampler_does_not_write(database):
     with database.begin() as db:
         db.execute(text('SELECT pg_advisory_xact_lock(7140234)'))

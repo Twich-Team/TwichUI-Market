@@ -1,8 +1,9 @@
 """Hourly bounded PostgreSQL storage measurements, independent of collection."""
 import logging
+import os
 import signal
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from sqlalchemy import delete, func, select, text
 from .db import Session, now
 from .models import StorageMeasurement
@@ -44,8 +45,13 @@ def history(db):
     rows=list(db.scalars(select(StorageMeasurement).order_by(StorageMeasurement.sampled_at)))
     elapsed=(rows[-1].sampled_at-rows[0].sampled_at).total_seconds() if len(rows)>1 else 0
     delta=rows[-1].database_bytes-rows[0].database_bytes if elapsed else None
+    # On a filesystem cutover, old capacity samples describe a different disk.
+    # Preserve those rows and the independent database/retention time series.
+    configured_start = os.environ.get('DATABASE_FILESYSTEM_HISTORY_START')
+    filesystem_start = aware_date(datetime.fromisoformat(configured_start)) if configured_start else None
     return {'samples':[{'sampled_at':r.sampled_at,'database_bytes':r.database_bytes,
-                       'filesystem_available_bytes':r.filesystem_available_bytes,
+                       'filesystem_available_bytes':r.filesystem_available_bytes
+                       if filesystem_start is None or aware_date(r.sampled_at)>=filesystem_start else None,
                        'retention_eligible_rows':r.retention_eligible_rows,
                        'retention_processed_rows':r.retention_processed_rows} for r in rows],
             'delta_bytes':delta,'elapsed_seconds':elapsed,

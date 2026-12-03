@@ -33,7 +33,13 @@ test('preferences auto-save every supported choice and restore across independen
  await market(page).selectOption('2');
  const catalogue=page.getByRole('region',{name:'Item catalogue',exact:true});
  await expect(catalogue.locator('tbody tr').first()).toBeVisible();
+ const resizedCatalogue = page.waitForResponse(response => {
+   const url = new URL(response.url());
+   return url.pathname === '/api/v1/markets/2/catalogue' && url.searchParams.get('page_size') === '50' && response.ok();
+ });
  await catalogue.getByLabel('Items per page').selectOption('50');
+ await resizedCatalogue;
+ await expect(catalogue).toHaveAttribute('aria-busy', 'false');
  await catalogue.getByText('Columns',{exact:true}).click();
  await page.getByRole('menuitemcheckbox',{name:'Listings',exact:true}).click();
  await expect(page.getByRole('menu')).toHaveCount(0);

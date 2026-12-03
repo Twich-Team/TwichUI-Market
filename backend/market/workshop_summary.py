@@ -31,6 +31,7 @@ FORMAT = 'twichui-workshop-summary'
 ALGORITHM = 'workshop-summary-v1:' + cp.ALGORITHM
 STAGING = 'workshop-summary-chunks-coverage-v1:' + cp.ALGORITHM
 PROJECTION_BATCH = 1000
+COLD_DERIVATION_VARIANTS = 1000
 BUCKETS = 64
 MAX_PART = 128 * 1024
 MAX_TOTAL = 8 * 1024 * 1024
@@ -273,9 +274,15 @@ def build(db, market, preparation=None, version=1):
     missing = [s for s in snapshots.values() if bridge.derivation(db, s, cp.ALGORITHM) is None]
     if any(not s.raw_retained for s in missing):
         raise HTTPException(409, 'Canonical source support is unavailable; no substitute pricing is activated')
-    for snapshot in missing[:1]:
-        bridge.prepare_snapshot(db, snapshot, cp.ALGORITHM, market.source_kind)
     if missing:
+        snapshot = missing[0]
+        if snapshot.listing_count > bridge.MAX_EAGER_LISTINGS:
+            bridge.prepare_snapshot(db, snapshot, cp.ALGORITHM, market.source_kind,
+                                    max_variants=COLD_DERIVATION_VARIANTS)
+            if preparation is not None:
+                preparation["retry_after_seconds"] = 1
+        else:
+            bridge.prepare_snapshot(db, snapshot, cp.ALGORITHM, market.source_kind)
         return None
     # Only current observed variants: historical-only identities are explicitly
     # outside this summary universe. History supports references, not daily charts.
