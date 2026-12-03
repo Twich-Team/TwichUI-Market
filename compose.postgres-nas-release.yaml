@@ -1,0 +1,33 @@
+x-database-filesystem: &database-filesystem
+  type: bind
+  source: ${MARKET_POSTGRES_DATA_DIR:?Set MARKET_POSTGRES_DATA_DIR to the mounted PostgreSQL data directory}
+  target: /database-filesystem
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-storage-history: &storage-history
+  DATABASE_FILESYSTEM_HISTORY_START: ${MARKET_POSTGRES_FILESYSTEM_HISTORY_START:?Set the first storage sampling time on the new filesystem}
+
+services:
+  db:
+    mem_limit: 1536m
+    memswap_limit: 2304m
+    volumes:
+      - type: bind
+        source: ${MARKET_POSTGRES_DATA_DIR:?Set MARKET_POSTGRES_DATA_DIR to the mounted PostgreSQL data directory}
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+  api:
+    environment: *storage-history
+    volumes: [*database-filesystem]
+  local-api:
+    environment: *storage-history
+    volumes: [*database-filesystem]
+  monitor:
+    volumes: [*database-filesystem]
+  retention:
+    volumes: [*database-filesystem]
+  worker:
+    volumes: [*database-filesystem]
