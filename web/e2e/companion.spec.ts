@@ -243,6 +243,7 @@ test("system-browser approval route survives login, delivers a one-use code and 
         exact: true,
       })
       .click();
+    await expect(card).not.toBeVisible();
     await page.getByRole("button",{name:"Access history",exact:true}).click();
     await expect(card.getByText("Revoked", { exact: true })).toBeVisible();
     expect(
