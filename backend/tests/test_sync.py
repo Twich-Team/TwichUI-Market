@@ -168,3 +168,36 @@ def test_pinned_watermark_releases_ingest_lock_before_page_reads(owner,database,
     assert int(newer['target_observation_id'])>original
     assert {r['item_id']:r['operation'] for r in newer['changes']}=={1:'delete',2:'upsert',3:'upsert',4:'upsert'}
     assert all(r['value']['recent_price']=='200' for r in newer['changes'] if r['operation']=='upsert')
+
+
+def test_busy_collector_reuses_existing_prefix_without_advancing(owner, database):
+    from sqlalchemy import text
+
+    market = setup(database, count=3)
+    path = f'/api/v1/sync/markets/{market}'
+    complete = owner.get(path).json()
+    first = owner.get(path, params={'limit': 1}).json()
+
+    with database.begin() as collector:
+        if collector.bind.dialect.name != 'postgresql':
+            pytest.skip('PostgreSQL competing ingest lock regression')
+        collector.execute(text('SELECT pg_advisory_xact_lock(7140232)'))
+        insert(collector, market, [2, 3, 4], 'uncommitted', price=200)
+
+        fresh = owner.get(path)
+        assert fresh.status_code == 503 and fresh.headers['retry-after'] == '5'
+        existing = owner.get(path, params={'cursor': complete['cursor']})
+        assert existing.status_code == 200
+        assert existing.json()['target_observation_id'] == complete['target_observation_id']
+        assert existing.json()['changes'] == []
+        continuation = owner.get(path, params={'cursor': first['cursor'], 'limit': 1})
+        assert continuation.status_code == 200
+        assert continuation.json()['target_observation_id'] == first['target_observation_id']
+
+    with database.begin() as collector:
+        collector.execute(text('SELECT pg_advisory_xact_lock(7140232)'))
+        assert owner.get(path, params={'cursor': complete['cursor']}).status_code == 503
+
+    updated = owner.get(path, params={'cursor': complete['cursor']})
+    assert updated.status_code == 200
+    assert int(updated.json()['target_observation_id']) > int(complete['target_observation_id'])
