@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .db import now, session
@@ -192,7 +193,12 @@ def login(body: Login, request: Request, response: Response, db: Session = Depen
     # Fixed windows stored in the database, shared across API processes.
     key = digest(f"{request.client.host if request.client else 'unknown'}:{body.username.lower()}")
     attempt = db.get(LoginAttempt, key, with_for_update=True)
-    if not attempt:
+    if attempt is None and db.bind.dialect.name == "postgresql":
+        # Another request can create the first row while this one is waiting.
+        db.execute(postgres_insert(LoginAttempt).values(
+            key=key, count=0, window_start=now()).on_conflict_do_nothing(index_elements=[LoginAttempt.key]))
+        attempt = db.get_one(LoginAttempt, key, with_for_update=True)
+    elif attempt is None:
         attempt = LoginAttempt(key=key, count=0, window_start=now())
         db.add(attempt)
         try:

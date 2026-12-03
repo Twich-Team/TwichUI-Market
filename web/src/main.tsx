@@ -37,12 +37,14 @@ function Login({
     ),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
+    [slowSignIn, setSlowSignIn] = useState(false),
     [notice, setNotice] = useState("");
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     setBusy(true);
     setError("");
+    const slowSignInTimer = register ? undefined : setTimeout(() => setSlowSignIn(true), 8000);
     try {
       const body = {
         username: String(form.get("username")),
@@ -57,10 +59,16 @@ function Login({
         const query=new URLSearchParams(location.search);query.delete("invite");
         history.replaceState(null, "", location.pathname+(query.size?`?${query}`:''));
         setNotice("Account created. Sign in with your new credentials.");
-      } else onSession(await api<BrowserSession>("/auth/login", "POST", body));
+      } else {
+        onSession(await api<BrowserSession>("/auth/login", "POST", body, undefined, 90000));
+      }
     } catch (error) {
-      setError(String((error as Error).message));
+      setError(!register && error instanceof ApiError && error.status === 408
+        ? "Sign-in took too long. Please try again."
+        : String((error as Error).message));
     } finally {
+      clearTimeout(slowSignInTimer);
+      setSlowSignIn(false);
       setBusy(false);
     }
   }
@@ -127,6 +135,9 @@ function Login({
           <p role="alert" className="error">
             {error}
           </p>
+        )}
+        {slowSignIn && (
+          <p role="status">The server is taking longer than usual to sign you in.</p>
         )}
         {notice && (
           <p role="status" className="success">

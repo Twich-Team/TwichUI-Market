@@ -1,7 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from sqlalchemy import select
+from threading import Event
+import pytest
+from sqlalchemy import event, select
 from market.db import now
-from market.models import Credential, Invitation, SecurityEvent, User
+from market.models import Credential, Invitation, LoginAttempt, SecurityEvent, User
+from market.security import digest
 
 
 def test_private_and_health(client):
@@ -9,6 +13,30 @@ def test_private_and_health(client):
     assert client.get('/api/v1/admin/access-summary').status_code == 401
     for path in ('/api/v1/auth/me', '/api/v1/admin/users', '/api/v1/devices'):
         assert client.get(path).status_code == 401
+
+
+def test_postgres_login_during_first_concurrent_attempt(client, database):
+    engine = database.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        pytest.skip("Requires concurrent PostgreSQL transactions")
+    insert_started = Event()
+
+    def observe_insert(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO login_attempts"):
+            insert_started.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with database.begin() as writer:
+            writer.add(LoginAttempt(key=digest("testclient:owner"), count=0, window_start=now()))
+            writer.flush()
+            event.listen(engine, "before_cursor_execute", observe_insert)
+            try:
+                response = executor.submit(client.post, "/api/v1/auth/login",
+                    json={"username": "owner", "password": "correct horse battery"})
+                assert insert_started.wait(5)
+            finally:
+                event.remove(engine, "before_cursor_execute", observe_insert)
+        assert response.result(timeout=10).status_code == 200
 
 
 def test_invitation_lifecycle_and_permissions(owner):

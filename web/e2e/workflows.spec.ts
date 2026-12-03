@@ -1,5 +1,23 @@
 import { test, expect, Page } from "@playwright/test";
 const password = "synthetic browser owner password";
+
+test("a stalled sign-in reports a timeout and permits retry", async ({ page }) => {
+  await page.clock.install();
+  await page.route("**/api/v1/auth/session", route => route.fulfill({ status: 401 }));
+  await page.route("**/api/v1/auth/login", () => {});
+  await page.goto("/");
+  await page.getByLabel("Username", { exact: true }).fill("owner");
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  const submit = page.getByRole("button", { name: "Sign in", exact: true });
+  await submit.click();
+  await expect(page.getByRole("button", { name: "Please wait…" })).toBeDisabled();
+  await page.clock.fastForward(9000);
+  await expect(page.getByRole("status")).toHaveText("The server is taking longer than usual to sign you in.");
+  await page.clock.fastForward(82000);
+  await expect(page.getByText("Sign-in took too long. Please try again.")).toBeVisible();
+  await expect(submit).toBeEnabled();
+});
+
 async function login(page: Page, username = "owner", secret = password) {
   await page.goto("/");
   await page.getByLabel("Username", { exact: true }).fill(username);
