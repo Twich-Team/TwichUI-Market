@@ -1282,8 +1282,10 @@ details .table-scroll {
   font: inherit;
   white-space: nowrap;
 }
-.table-menu {
+.table-menu-positioner {
   z-index: 100;
+}
+.table-menu {
   background: #251c14;
   border: 1px solid #735b39;
   border-radius: 5px;

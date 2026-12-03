@@ -47,7 +47,7 @@ export function ColumnMenu<T>({table,closeAfterChange=false}:{table:Table<T>;clo
   return <Menu.Root open={open} onOpenChange={setOpen}>
           <Menu.Trigger className="column-menu-trigger">Columns</Menu.Trigger>
           <Menu.Portal>
-            <Menu.Positioner sideOffset={6}>
+            <Menu.Positioner className="table-menu-positioner" sideOffset={6}>
               <Menu.Popup className="table-menu">
                 {table
                   .getAllLeafColumns()
