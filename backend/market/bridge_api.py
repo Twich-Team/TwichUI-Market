@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from . import canonical_pricing as cp, environment
 from .bridge_contract import contract
 from .db import now, session
+from .ingest import MAX_LISTINGS as MAX_FEED_LISTINGS
 from .market_api import MarketId, require_market
 from .market_configuration import mapping_for
 from .models import (BridgeDerivation, BridgeDerivedRecord, BridgeGeneration, BridgeRecord,
@@ -35,6 +36,10 @@ REVISION=1
 MAX_PAGE_BYTES=1024*1024
 MAX_PAGE_RECORDS=100
 MAX_RECORDS=150_000
+MAX_EAGER_LISTINGS = 2 * cp.MAX_LISTINGS
+# Unified markets can publish one auction feed and one commodity feed.
+MAX_UNIFIED_LISTINGS = 2 * MAX_FEED_LISTINGS
+DERIVATION_BATCH_LISTINGS = 20_000
 MAX_COLD_SNAPSHOTS=4
 CACHE_HOURS=1
 MAX_GENERATIONS=8
@@ -104,7 +109,7 @@ def legacy_distribution(rows):
 
 
 def prepare_snapshot(db,snapshot,algorithm,source,*,max_variants=None):
-    """At most 150k original rows, streamed/grouped by exact variant; atomically cached."""
+    """Derive complete variants and seal only after covering the entire snapshot."""
     # Summary and detailed exports share derived rows. This independent cache
     # reservation never acquires or blocks the collector's ingest lock here.
     if db.bind.dialect.name=='postgresql' and not db.scalar(
@@ -113,7 +118,9 @@ def prepare_snapshot(db,snapshot,algorithm,source,*,max_variants=None):
     if derivation(db,snapshot,algorithm):return True
     if not snapshot.raw_retained:
         raise HTTPException(409,'Canonical originals unavailable; request asking-v1-provisional explicitly')
-    if snapshot.listing_count>2*cp.MAX_LISTINGS:raise HTTPException(413,'Snapshot listing bound')
+    listing_limit = MAX_EAGER_LISTINGS if max_variants is None else MAX_UNIFIED_LISTINGS
+    if snapshot.listing_count > listing_limit:
+        raise HTTPException(413, 'Snapshot listing bound')
     query=select(Listing).where(Listing.snapshot_id==snapshot.id).order_by(Listing.item_id,Listing.variant_key)
     previous=db.execute(select(BridgeDerivedRecord.item_id,BridgeDerivedRecord.variant_key).where(
         BridgeDerivedRecord.snapshot_id==snapshot.id,BridgeDerivedRecord.algorithm==algorithm,
@@ -121,12 +128,13 @@ def prepare_snapshot(db,snapshot,algorithm,source,*,max_variants=None):
     if previous:query=query.where(tuple_(Listing.item_id,Listing.variant_key)>tuple(previous))
     count=records=0;pending=[];complete=True
     for (item,key),group in groupby(db.scalars(query.execution_options(yield_per=1000)),key=lambda x:(x.item_id,x.variant_key)):
-        if max_variants is not None and records>=max_variants:
+        if max_variants is not None and (records >= max_variants or count >= DERIVATION_BATCH_LISTINGS):
             complete=False;break
         rows=[];descriptor=None;kinds=set()
         for r in group:
             count+=1
-            if count>2*cp.MAX_LISTINGS:raise HTTPException(413,'Snapshot listing bound')
+            if count > listing_limit or len(rows) >= cp.MAX_LISTINGS:
+                raise HTTPException(413, 'Snapshot listing bound')
             descriptor=r.variant;kinds.add(r.source_kind)
             rows.append({'item_id':item,'variant_key':key,'quantity':r.quantity,
                          'total_copper':str(r.buyout) if r.buyout is not None else None,

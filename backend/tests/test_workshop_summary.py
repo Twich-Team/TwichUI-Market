@@ -8,7 +8,7 @@ from pathlib import Path
 from datetime import timedelta
 from sqlalchemy import event, func, select, text
 from market import workshop_summary as summary
-from market.models import BridgeGeneration, BridgeRecord, Listing, Observation
+from market.models import BridgeDerivation, BridgeDerivedRecord, BridgeGeneration, BridgeRecord, Listing, Observation
 from test_bridge_export import bridge, contract_bundle, key
 from test_market_configuration import verified_player_mapping
 
@@ -71,6 +71,36 @@ def test_current_universe_exact_variants_prices_sparse_history_and_no_archive(so
     assert r.status_code == 304 and not r.content
     with database() as db:
         assert {m.__tablename__: db.scalar(select(func.count()).select_from(m)) for m in (Listing, Observation)} == original
+
+
+def test_large_historical_snapshot_resumes_before_publishing_v3(source, database, monkeypatch):
+    client, market_id, observations, snapshots = source
+    expected, expected_rows, _ = download(source, version=3)
+    monkeypatch.setattr(summary.bridge, 'MAX_EAGER_LISTINGS', 5)
+    monkeypatch.setattr(summary.bridge, 'DERIVATION_BATCH_LISTINGS', 3)
+    with database.begin() as db:
+        for model in (BridgeGeneration, BridgeDerivedRecord, BridgeDerivation):
+            db.execute(model.__table__.delete())
+
+    path = f'/api/v1/workshop/markets/{market_id}/summary'
+    first = client.get(path, params={'contract_version': 3})
+    assert first.status_code == 202 and first.headers['retry-after'] == '1'
+    with database() as db:
+        assert 0 < db.scalar(select(func.count()).select_from(BridgeDerivedRecord)) < 4
+        assert db.scalar(select(func.count()).select_from(BridgeDerivation)) == 0
+
+    for _ in range(10):
+        response = client.get(path, params={'contract_version': 3})
+        if response.status_code != 202:
+            break
+    assert response.status_code == 200, response.text
+    manifest, rows, _ = download(source, version=3)
+    assert manifest == expected
+    assert rows == expected_rows
+    assert manifest['source_observation']['observation_id'] == str(observations[-1])
+    with database() as db:
+        counts = dict(db.execute(select(BridgeDerivation.snapshot_id, BridgeDerivation.record_count)).all())
+        assert counts == dict(zip(snapshots, (4, 3)))
 
 
 def test_native_authorization_market_binding_missing_mapping_and_expiry(source, database):
