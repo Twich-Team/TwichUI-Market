@@ -190,12 +190,16 @@ def restore(manager,actor,job_id,*,automatic=False):
                 evidence['migration']=output(['psql','-d',database,'-Atc','SELECT version_num FROM alembic_version'],env)
             if os.environ.get('RESTORE_VALIDATE_MARKET_SCHEMA') == 'true':
                 evidence['market'] = validate_market(database, env, evidence)
-            manifest.update(restoration_verified_at=stamp(),restored=evidence)
-            if automatic:
-                # An operation pin is distinct from an administrator's explicit protected flag.
-                manifest['recovery_pin']=True
-                manifest['required_by']=sorted(set(manifest.get('required_by',[]))|{'automatic-retention'})
-            manager.write_json(row['filename'][:-5]+'.json',manifest)
+            current = manager.get(db, 'automatic_recovery', {})
+            if automatic or current.get('backup_id') != row['id']:
+                manifest.update(restoration_verified_at=stamp(),restored=evidence)
+                if automatic:
+                    # An operation pin is distinct from explicit administrator protection.
+                    manifest['recovery_pin']=True
+                    manifest['required_by']=sorted(set(manifest.get('required_by',[]))|{'automatic-retention'})
+                manager.write_json(row['filename'][:-5]+'.json',manifest)
+            # A manual recheck has its own receipt. Keep the manifest timestamp
+            # pinned to the active automatic recovery record until it is renewed.
             if automatic:publish_recovery(manager,db,actor,row,manifest)
             job.update(status='succeeded',finished_at=stamp(),restored=evidence,backup_id=row['id'])
             if automatic:manager.set(db,'automatic_restore_retry',None)
