@@ -128,7 +128,8 @@ class Backups(unittest.TestCase):
             self.assertEqual(sum(day['succeeded']+day['failed'] for day in result['days']),1000)
 
     def test_operations_report_separates_latest_backup_from_restore_and_excludes_secrets(self):
-        self.policy(enabled=True, interval_seconds=12*3600)
+        self.policy(enabled=True, interval_seconds=12*3600, max_bytes=10*GIB)
+        self.archive('managed-budget', '2026-12-13T02:00:00+00:00')
         with self.manager.db() as db:
             self.manager.receipt(db, 'scheduler', 'backup.published', {
                 'manifest': {'bytes': GIB, 'filename': 'private-archive.dump'},
@@ -140,6 +141,8 @@ class Backups(unittest.TestCase):
         self.assertEqual(report['latest_restore_status'], 'failed')
         self.assertEqual(report['interval_seconds'], 43200)
         self.assertEqual(report['backup_required_bytes'], RESERVE + (3*GIB//2) + 64*1024**2)
+        self.assertEqual(report['backup_budget_available_bytes'], 10*GIB - (self.root/'market-managed-budget.dump').stat().st_size)
+        self.assertEqual(report['backup_budget_warning_bytes'], 4*report['backup_budget_required_bytes'])
         self.assertIsNotNone(report['last_success'])
         self.assertNotIn('private', json.dumps(report))
 

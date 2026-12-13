@@ -1,11 +1,12 @@
 """Publish bounded, credential-free observations for the private operations API."""
+from datetime import timedelta
 from pathlib import Path
 import json
 import os
 import subprocess
 import time
 
-from management import RESERVE, Refused, stamp
+from management import RESERVE, Refused, date, stamp
 from providers import StorageError
 from recovery import atomic_json, restore_capacity
 
@@ -30,10 +31,14 @@ def sample(manager, previous=None):
         report['backup_warning_bytes'] = policy['warning_free_bytes']
         successes = db.execute("SELECT at,json_extract(detail,'$.manifest.bytes') FROM receipts WHERE action='backup.published' ORDER BY at DESC LIMIT 5").fetchall()
         report['last_success'] = successes[0][0] if successes else None
-        report['backup_required_bytes'] = RESERVE + manager.estimate([
+        estimate = manager.estimate([
             {'bytes': size, 'verification': 'archive_integrity_verified'}
             for _, size in successes if type(size) is int and size > 0
         ])
+        report['backup_required_bytes'] = RESERVE + estimate
+        report['backup_budget_bytes'] = policy['max_bytes']
+        report['backup_budget_required_bytes'] = estimate if policy['max_bytes'] else None
+        report['backup_budget_warning_bytes'] = max(policy['warning_free_bytes'], 4 * estimate) if policy['max_bytes'] else None
         latest = db.execute("SELECT action FROM receipts WHERE action IN ('backup.queued','backup.started','backup.published','backup.failed') ORDER BY at DESC LIMIT 1").fetchone()
         report['latest_backup_status'] = BACKUP_ACTIONS[latest[0]] if latest else None
         backup = manager.get(db, 'job', {})
@@ -72,6 +77,9 @@ def sample(manager, previous=None):
     except (OSError, StorageError):
         pass
 
+    if policy['max_bytes']:
+        measure_budget(manager, report, previous)
+
     if os.environ.get('BACKUP_RESTORE_TEST_ENABLED') == 'true':
         try:
             capacity = restore_capacity()
@@ -81,6 +89,27 @@ def sample(manager, previous=None):
         except (OSError, Refused, subprocess.SubprocessError, ValueError):
             pass
     return report
+
+
+def measure_budget(manager, report, previous):
+    measured = 'backup_budget_measured_at'
+    available = 'backup_budget_available_bytes'
+    if previous.get('backup_budget_bytes') == report['backup_budget_bytes']:
+        report.update({key: previous.get(key) for key in (measured, available)})
+    if report.get(measured) and date(report['measured_at']) - date(report[measured]) < timedelta(hours=1):
+        return
+    try:
+        with manager.lock():
+            manager._operation_deadline = time.monotonic() + 8
+            rows, _ = manager.rows()
+        used = sum(row['bytes'] for row in rows) if all(row['bytes'] is not None for row in rows) else None
+        report[available] = max(0, report['backup_budget_bytes'] - used) if used is not None else None
+        report[measured] = stamp()
+    except Refused:
+        pass
+    except (OSError, StorageError):
+        report[available] = None
+        report[measured] = None
 
 
 def monitor(manager, stopped):
