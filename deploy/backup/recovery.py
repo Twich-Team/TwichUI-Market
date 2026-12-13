@@ -1,5 +1,6 @@
 """Resource-bounded isolated restore verification and renewal of recovery evidence."""
 from datetime import datetime, timezone, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,50 @@ import time
 import uuid
 
 GIB=1024**3
+RESTORE_PROBE_SQL = 'SELECT pg_database_size(current_database())'
+
+
+def restore_filesystem():
+    from management import Refused
+    path = Path(os.environ.get('RESTORE_FILESYSTEM_PATH', '/tmp'))
+    volume_id = os.environ.get('RESTORE_VOLUME_ID')
+    if volume_id:
+        marker = path / 'volume-id'
+        try:
+            valid = (not marker.is_symlink() and marker.is_file()
+                     and marker.stat().st_size <= 128
+                     and marker.read_text().strip() == volume_id)
+        except OSError:
+            valid = False
+        if not valid:
+            raise Refused('The dedicated isolated restore volume is not mounted')
+    return path
+
+
+def restore_capacity():
+    """Estimate copied heap/index size, WAL and transient index build files."""
+    from management import Refused
+    filesystem = restore_filesystem()
+    size = int(output(['psql', '-Atc', RESTORE_PROBE_SQL], os.environ, timeout=10))
+    reserve = int(os.environ.get('RESTORE_MIN_FREE_BYTES', str(2 * GIB)))
+    configured_limit = os.environ.get('RESTORE_MAX_DATABASE_BYTES')
+    maximum = int(configured_limit) if configured_limit else None
+    if size <= 0 or reserve < GIB or (maximum is not None and maximum <= 0):
+        raise Refused('Invalid isolated restore capacity measurement or configuration')
+    disk = os.statvfs(filesystem)
+    required = 2 * size + reserve
+    return dict(source_database_bytes=size, restore_available_bytes=disk.f_bavail * disk.f_frsize,
+                restore_capacity_bytes=disk.f_blocks * disk.f_frsize, restore_required_bytes=required,
+                restore_warning_bytes=required + max(2 * GIB, size // 2),
+                restore_max_database_bytes=maximum, reserve_bytes=reserve)
+
+
+def require_restore_capacity(capacity):
+    from management import Refused
+    limit = capacity['restore_max_database_bytes']
+    if (limit is not None and capacity['source_database_bytes'] > limit
+            or capacity['restore_available_bytes'] < capacity['restore_required_bytes']):
+        raise Refused('Isolated restore capacity or filesystem safety reserve is insufficient')
 
 
 def target_environment():
@@ -23,6 +68,10 @@ def target_environment():
         raise Refused('Restore verification cannot use the production PostgreSQL server')
     result.update(PGHOST=target,PGPORT=os.environ.get('RESTORE_PGPORT','5432'),
         PGUSER=os.environ.get('RESTORE_PGUSER','market'),PGDATABASE='market_test',PGCONNECT_TIMEOUT='5')
+    if os.environ.get('PGDATABASE') != 'market_test':
+        result.pop('PGPASSWORD', None)
+        result.pop('PGPASSFILE', None)
+        result.pop('PGSSLMODE', None)
     if os.environ.get('RESTORE_PGPASSWORD_FILE'):
         result['PGPASSWORD']=Path(os.environ['RESTORE_PGPASSWORD_FILE']).read_text().strip()
     elif os.environ.get('RESTORE_PGPASSWORD'):result['PGPASSWORD']=os.environ['RESTORE_PGPASSWORD']
@@ -53,6 +102,34 @@ def atomic_json(directory,name,value):
     finally:temporary.unlink(missing_ok=True)
 
 
+class CheckedArchive:
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+        self.bytes = 0
+
+    def read(self, size):
+        data = self.stream.read(size)
+        self.digest.update(data)
+        self.bytes += len(data)
+        return data
+
+
+def nas_recovery_destination(manager, row):
+    """Accept only the dedicated, encrypted NAS origin for off-VM proof."""
+    host = os.environ.get('BACKUP_OFF_VM_HOST')
+    share = os.environ.get('BACKUP_OFF_VM_SHARE')
+    failure_domain = os.environ.get('BACKUP_OFF_VM_FAILURE_DOMAIN')
+    if not all((host, share, failure_domain)) or not row.get('storage_id'):
+        return None
+    config = manager.candidate(row['storage_id'])
+    if (config.get('type') == 'smb' and config.get('host') == host
+            and config.get('port', 445) == 445 and config.get('share') == share
+            and config.get('directory', '') == '' and config.get('require_encryption') is True):
+        return failure_domain
+    return None
+
+
 def restore(manager,actor,job_id,*,automatic=False):
     from management import Refused,stamp
     with manager.lock(),manager.db() as db:
@@ -64,23 +141,23 @@ def restore(manager,actor,job_id,*,automatic=False):
         try:
             if os.environ.get('BACKUP_RESTORE_TEST_ENABLED')!='true':raise Refused('Isolated restore capacity is not configured')
             env=target_environment()
+            expected_cluster = os.environ.get('RESTORE_EXPECTED_CLUSTER_NAME')
+            if expected_cluster and output(['psql', '-Atc', 'SHOW cluster_name'], env) != expected_cluster:
+                raise Refused('The disposable PostgreSQL cluster identity did not verify')
             previous=manager.get(db,'restore_cleanup')
             if previous:
                 if not re.fullmatch(r'market_test_restore_[a-f0-9]{20}',previous):raise Refused('Unsafe restore cleanup receipt')
                 subprocess.run(['dropdb','--if-exists','--force',previous],env=env,check=True,timeout=30,stderr=subprocess.DEVNULL)
                 manager.set(db,'restore_cleanup',None);db.commit()
             row=manager.find(db,job['backup_id'])
-            if manager.checksum(row['filename'])!=row['sha256']:raise Refused('Archive checksum failed')
             major=int(output(['psql','-Atc','SHOW server_version_num'],env))//10000
             manifest=manager.read_json(row['filename'][:-5]+'.json')
             if manifest['postgres_major']!=major:raise Refused('Isolated restore PostgreSQL major version must match the archive')
-            maximum=int(os.environ.get('RESTORE_MAX_DATABASE_BYTES',str(32*GIB)))
-            reserve=int(os.environ.get('RESTORE_MIN_FREE_BYTES',str(2*GIB)))
-            filesystem=Path(os.environ.get('RESTORE_FILESYSTEM_PATH','/tmp'))
-            size=int(output(['psql','-Atc','SELECT pg_database_size(current_database())'],os.environ))
-            disk=os.statvfs(filesystem)
-            if size>maximum or disk.f_bavail*disk.f_frsize<2*size+reserve:
-                raise Refused('Isolated restore capacity or filesystem safety reserve is insufficient')
+            capacity = restore_capacity()
+            require_restore_capacity(capacity)
+            maximum = capacity['restore_max_database_bytes']
+            reserve = capacity['reserve_bytes']
+            filesystem = restore_filesystem()
             manager.set(db,'restore_cleanup',database);job['database']=database;manager.set(db,'restore',job);db.commit()
             subprocess.run(['createdb',database],env=env,check=True,timeout=30,stderr=subprocess.DEVNULL);created=True
             next_check=0
@@ -90,10 +167,13 @@ def restore(manager,actor,job_id,*,automatic=False):
                 next_check=time.monotonic()+3
                 disk=os.statvfs(filesystem)
                 measured=int(output(['psql','-Atc',"SELECT pg_database_size('"+database+"')"],env,timeout=10))
-                if measured>maximum or disk.f_bavail*disk.f_frsize<reserve:
+                if (maximum is not None and measured > maximum) or disk.f_bavail*disk.f_frsize<reserve:
                     raise Refused('Isolated restore exceeded its storage budget; recovery remains paused')
             with manager.store.open(row['filename']) as source:
-                manager.decode(source,database,env=env,check=resource_check)
+                checked = CheckedArchive(source)
+                manager.decode(checked,database,env=env,check=resource_check)
+            if checked.digest.hexdigest() != row['sha256'] or checked.bytes != row['bytes']:
+                raise Refused('Bytes restored do not match the verified archive')
             # pg_restore validated constraints/index creation. Capture actual schema and table populations.
             tables=output(['psql','-d',database,'-Atc',"SELECT coalesce(json_agg(tablename ORDER BY tablename),'[]') FROM pg_tables WHERE schemaname='public'"],env)
             names=json.loads(tables)
@@ -104,6 +184,8 @@ def restore(manager,actor,job_id,*,automatic=False):
             evidence=dict(tables=len(names),row_counts=counts,database_bytes=int(output(['psql','-Atc',"SELECT pg_database_size('"+database+"')"],env)))
             if 'alembic_version' in names:
                 evidence['migration']=output(['psql','-d',database,'-Atc','SELECT version_num FROM alembic_version'],env)
+            if os.environ.get('RESTORE_VALIDATE_MARKET_SCHEMA') == 'true':
+                evidence['market'] = validate_market(database, env, evidence)
             manifest.update(restoration_verified_at=stamp(),restored=evidence)
             if automatic:
                 # An operation pin is distinct from an administrator's explicit protected flag.
@@ -127,16 +209,67 @@ def restore(manager,actor,job_id,*,automatic=False):
         return job
 
 
+def validate_market(database, env, evidence):
+    """Exercise Market's account, current market and retained-history relations."""
+    from management import Refused
+    required = {'alembic_version', 'users', 'markets', 'observations', 'snapshots',
+                'listings', 'snapshot_statistics', 'daily_observations'}
+    if not required.issubset(evidence['row_counts']) or not re.fullmatch(
+            r'[a-z0-9_]{1,64}', evidence.get('migration', '')):
+        raise Refused('Restored database is missing the Market schema or migration revision')
+    query = """
+        WITH enabled_heads AS (
+            SELECT latest.snapshot_id FROM markets AS market
+            JOIN LATERAL (
+                SELECT snapshot_id FROM observations
+                WHERE market_id = market.id AND NOT synthetic
+                ORDER BY retrieved_at DESC, id DESC LIMIT 1
+            ) AS latest ON true
+            JOIN snapshots ON snapshots.id = latest.snapshot_id
+            WHERE market.enabled AND market.verified AND snapshots.statistics_retained
+        )
+        SELECT json_build_object(
+            'active_administrators', (SELECT count(*) FROM users WHERE active AND role = 'admin'),
+            'heads_with_prices', (SELECT count(*) FROM enabled_heads AS head WHERE EXISTS (
+                SELECT 1 FROM snapshot_statistics
+                WHERE snapshot_id = head.snapshot_id AND supply > 0 AND recent_price > 0
+            )),
+            'historical_observation_present', EXISTS (
+                SELECT 1 FROM daily_observations AS day
+                JOIN observations ON observations.id = day.observation_id
+                WHERE NOT observations.synthetic
+            ),
+            'validated_foreign_keys', (SELECT count(*) FROM pg_constraint
+                                      WHERE contype = 'f' AND convalidated)
+        )
+    """
+    result = json.loads(output(['psql', '-d', database, '-Atc', query], env, timeout=30))
+    if not all(result.values()):
+        raise Refused('Restored Market account, market statistics or historical records did not verify')
+    return result
+
+
 def publish_recovery(manager,db,actor,row,manifest):
     from management import Refused,stamp
     directory=os.environ.get('BACKUP_RECOVERY_DIRECTORY')
     approval=os.environ.get('RETENTION_LOCAL_RECOVERY_APPROVAL','')
-    if not directory or not approval:raise Refused('Owner-approved recovery evidence destination is unavailable')
+    off_vm = os.environ.get('BACKUP_OFF_VM_FAILURE_DOMAIN')
+    if not directory or (not off_vm and not approval):
+        raise Refused('Recovery evidence destination is unavailable')
+    if off_vm:
+        if not nas_recovery_destination(manager, row) or manager.store.kind != 'smb':
+            raise Refused('The restored archive is outside the configured encrypted NAS destination')
+        info = manager.store.info(row['filename'])
+        if info['identity'] != manifest['file_identity'] or info['bytes'] != manifest['bytes']:
+            raise Refused('NAS archive identity changed during restore verification')
     created=datetime.fromisoformat(manifest['created_at'])
     if datetime.now(timezone.utc)-created>=timedelta(hours=24):raise Refused('Archive creation is older than the retention recovery window; a new scheduled backup is needed')
     evidence=dict(backup_id=row['id'],filename=row['filename'],sha256=manifest['sha256'],restored_archive_sha256=manifest['sha256'],
         local_restoration_verified_at=manifest['restoration_verified_at'],archive_created_at=manifest['created_at'],expires_at=(created+timedelta(hours=24)).isoformat(),owner_approval_reference=approval,
-        off_vm_verified=False,off_vm_verified_at=None,automatic=True,verified_at=stamp())
+        off_vm_verified=bool(off_vm),off_vm_verified_at=manifest['restoration_verified_at'] if off_vm else None,
+        automatic=True,verified_at=stamp())
+    if off_vm:
+        evidence['failure_domain'] = off_vm
     atomic_json(directory,'evidence.json',evidence)
     if os.environ.get('BACKUP_STATUS_DIRECTORY'):
         atomic_json(os.environ['BACKUP_STATUS_DIRECTORY'],'status.json',dict(status='ok',filename=row['filename'],
@@ -172,6 +305,8 @@ def automatic_tick(manager):
         if retry and date(retry)>datetime.now(timezone.utc):return False
         rows,_=manager.rows()
         eligible=[r for r in rows if r['verification']=='archive_integrity_verified' and datetime.now(timezone.utc)-date(r['created_at'])<timedelta(hours=24)]
+        if os.environ.get('BACKUP_OFF_VM_FAILURE_DOMAIN'):
+            eligible = [r for r in eligible if nas_recovery_destination(manager, r)]
         if not eligible:return False
         newest=eligible[0]
         current=manager.get(db,'automatic_recovery',{})
