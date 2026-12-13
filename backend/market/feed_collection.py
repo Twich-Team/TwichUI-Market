@@ -154,6 +154,24 @@ def capture_feed(db, market, feed, client, at, staged, *, force_refresh):
     return check
 
 
+def validate_no_overlap(db, snapshot_id, source_kind, rows, groups):
+    # Validate against first-feed rows written inside the publication transaction
+    # or retained by that immutable snapshot. Bounded batches avoid holding an
+    # additional feed-wide ID/variant index while decoding the second capture.
+    for batch in batched(rows, BATCH_SIZE):
+        duplicate = db.scalar(select(Listing.id).where(
+            Listing.snapshot_id == snapshot_id, Listing.source_kind != source_kind,
+            Listing.auction_id.in_([row.auction_id for row in batch])).limit(1))
+        if duplicate is not None:
+            raise ValueError('Unverified cross-feed overlap')
+    for batch in batched(groups, BATCH_SIZE):
+        duplicate = db.scalar(select(SnapshotStatistic.item_id).where(
+            SnapshotStatistic.snapshot_id == snapshot_id, SnapshotStatistic.source_kind != source_kind,
+            tuple_(SnapshotStatistic.item_id, SnapshotStatistic.variant_key).in_(batch)).limit(1))
+        if duplicate is not None:
+            raise ValueError('Unverified cross-feed overlap')
+
+
 def publish(db, market, checks, at, staged):
     """Publish a complete logical observation and its rows in one transaction."""
     captures = [db.get(FeedCapture, check.capture_id, options=(defer(FeedCapture.compressed_payload),))
@@ -172,19 +190,13 @@ def publish(db, market, checks, at, staged):
     if needs_raw or needs_statistics:
         if needs_raw: db.execute(delete(Listing).where(Listing.snapshot_id == snapshot.id))
         if needs_statistics: db.execute(delete(SnapshotStatistic).where(SnapshotStatistic.snapshot_id == snapshot.id))
-        seen_ids, seen_variants = set(), set()
-        for capture in captures:
+        for index, capture in enumerate(captures):
             rows = staged.pop(capture.id, None)
             if rows is None:
                 rows, _ = read_snapshot(decode(capture), capture.source_kind, Validation(), base_commodities=True)
             groups = group_listings(rows)
-            # Same listing/variant in both feeds would need independently
-            # verified overlap semantics. Fail closed, never double-count it.
-            if any(row.auction_id in seen_ids for row in rows) or any(key in seen_variants for key in groups):
-                raise ValueError('Unverified cross-feed overlap')
-            if capture is not captures[-1]:
-                seen_ids.update(row.auction_id for row in rows)
-                seen_variants.update(groups)
+            if index:
+                validate_no_overlap(db, snapshot.id, capture.source_kind, rows, groups)
             if needs_raw:
                 write_listings(db, snapshot.id, capture.source_kind, rows)
             if needs_statistics:
