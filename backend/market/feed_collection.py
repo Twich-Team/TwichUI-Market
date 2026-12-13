@@ -13,7 +13,7 @@ from itertools import batched
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
-from sqlalchemy import delete, insert, select, tuple_
+from sqlalchemy import Integer, String, column, delete, insert, select, values
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import defer
 from .auction_payload import MAX_PAYLOAD
@@ -154,6 +154,10 @@ def capture_feed(db, market, feed, client, at, staged, *, force_refresh):
     return check
 
 
+def variant_keys(batch):
+    return values(column('item_id', Integer), column('variant_key', String(64))).data(batch).cte('variant_keys')
+
+
 def validate_no_overlap(db, snapshot_id, source_kind, rows, groups):
     # Validate against first-feed rows written inside the publication transaction
     # or retained by that immutable snapshot. Bounded batches avoid holding an
@@ -165,9 +169,10 @@ def validate_no_overlap(db, snapshot_id, source_kind, rows, groups):
         if duplicate is not None:
             raise ValueError('Unverified cross-feed overlap')
     for batch in batched(groups, BATCH_SIZE):
-        duplicate = db.scalar(select(SnapshotStatistic.item_id).where(
-            SnapshotStatistic.snapshot_id == snapshot_id, SnapshotStatistic.source_kind != source_kind,
-            tuple_(SnapshotStatistic.item_id, SnapshotStatistic.variant_key).in_(batch)).limit(1))
+        keys = variant_keys(batch)
+        duplicate = db.scalar(select(SnapshotStatistic.item_id).join(
+            keys, (SnapshotStatistic.item_id == keys.c.item_id) & (SnapshotStatistic.variant_key == keys.c.variant_key)
+        ).where(SnapshotStatistic.snapshot_id == snapshot_id, SnapshotStatistic.source_kind != source_kind).limit(1))
         if duplicate is not None:
             raise ValueError('Unverified cross-feed overlap')
 
@@ -205,15 +210,20 @@ def publish(db, market, checks, at, staged):
             # identities. Ordinary historical absence behavior stays unchanged.
             if capture.source_kind == 'commodities':
                 for batch in batched(groups, BATCH_SIZE):
-                    existing = set(db.execute(select(ItemSourceCoverage.item_id, ItemSourceCoverage.variant_key).where(
-                        ItemSourceCoverage.market_id == market.id,
-                        tuple_(ItemSourceCoverage.item_id, ItemSourceCoverage.variant_key).in_(batch))))
+                    keys = variant_keys(batch)
+                    existing = set(db.execute(select(ItemSourceCoverage.item_id, ItemSourceCoverage.variant_key)
+                        .join(keys, (ItemSourceCoverage.item_id == keys.c.item_id)
+                              & (ItemSourceCoverage.variant_key == keys.c.variant_key))
+                        .where(ItemSourceCoverage.market_id == market.id)))
                     additions = [key for key in batch if key not in existing]
                     if not additions:
                         continue
-                    prior = db.scalar(select(SnapshotStatistic.item_id).join(Snapshot, Snapshot.id==SnapshotStatistic.snapshot_id).where(
-                        Snapshot.market_id==market.id, SnapshotStatistic.source_kind=='auctions',
-                        tuple_(SnapshotStatistic.item_id, SnapshotStatistic.variant_key).in_(additions)).limit(1))
+                    keys = variant_keys(additions)
+                    prior = db.scalar(select(SnapshotStatistic.item_id)
+                        .join(keys, (SnapshotStatistic.item_id == keys.c.item_id)
+                              & (SnapshotStatistic.variant_key == keys.c.variant_key))
+                        .join(Snapshot, Snapshot.id == SnapshotStatistic.snapshot_id)
+                        .where(Snapshot.market_id == market.id, SnapshotStatistic.source_kind == 'auctions').limit(1))
                     if prior is not None:
                         raise ValueError('Unverified historical source transition')
                     db.execute(insert(ItemSourceCoverage), [
