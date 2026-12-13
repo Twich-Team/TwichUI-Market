@@ -8,6 +8,23 @@ async function signIn(page:Page,path='/?market=1'){
 async function capture(page:Page,name:string){fs.mkdirSync(output,{recursive:true});await page.screenshot({path:`${output}/${name}.png`,fullPage:true});}
 async function accessible(page:Page,name:string){const a=await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21aa']).analyze();fs.mkdirSync('../artifacts/explorer-details/accessibility',{recursive:true});fs.writeFileSync(`../artifacts/explorer-details/accessibility/${name}.json`,JSON.stringify(a.violations,null,2));expect(a.violations).toEqual([]);}
 async function exact(page:Page,item=12363,market=1){const r=await page.request.get(`/api/v1/markets/${market}/catalogue/${item}/variants`);expect(r.status()).toBe(200);return (await r.json()).variants[0].variant_key as string;}
+test('authenticated cached artwork decodes in search, research and current listings',async({page})=>{
+ await signIn(page,'/?market=1&q=12363');
+ const loaded=async (selector:string)=>{
+  const image=page.locator(selector);
+  await image.scrollIntoViewIfNeeded();
+  await expect(image).toHaveAttribute('src',/^\/api\/v1\/items\/eu\/12363\/icon\?v=[a-f0-9]{64}$/);
+  await expect.poll(()=>image.evaluate((element:HTMLImageElement)=>element.naturalWidth)).toBe(2);
+ };
+ await loaded('.catalogue-identity img');
+ await page.getByRole('link',{name:'Research Synthetic Arcane Crystal',exact:true}).click();
+ await loaded('.research-heading img');
+ await page.getByRole('region',{name:'Current auctions',exact:true}).scrollIntoViewIfNeeded();
+ await loaded('.research-listings-heading img');
+ await page.setViewportSize({width:390,height:844});
+ await page.getByRole('link',{name:'← Back to Explorer',exact:true}).click();
+ await loaded('.mobile-item-heading img');
+});
 test('a stalled search ends with an actionable error and Retry can reach an empty result',async({page})=>{
  await signIn(page);
  const table=page.getByRole('region',{name:'Item catalogue',exact:true});

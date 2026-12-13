@@ -169,7 +169,7 @@ function Research({ route, market }: { route: ItemRoute; market: Market }) {
       <Variants key={`${marketId}:${item}`} market={marketId} item={group} replaceSelection selectedVariant={variant}
         snapshot={snapshot} onRefreshCatalogue={() => { void overview.refetch(); }}/>
     </details>}
-    {variant && <CurrentListings key={`${marketId}:${item}:${variant}`} market={marketId} item={item} variant={variant}/>}
+    {variant && <CurrentListings key={`${marketId}:${item}:${variant}`} market={marketId} item={item} variant={variant} identity={identity}/>}
 
     <section className="panel padded research-metadata" aria-label="Item metadata">
       <details open={!!profile.error}>

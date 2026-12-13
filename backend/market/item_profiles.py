@@ -17,6 +17,7 @@ def profile(market_id: MarketId,item_id: MarketId,user: User=Depends(identity),d
     market=require_market(db,market_id)
     row=db.get(ItemMetadata,(market.region,item_id))
     media=db.get(ItemMedia,(market.region,item_id))
+    cached=bool(media and media.data and media.asset_hash)
     fallback=json.loads(row.fallback) if row and row.fallback else None
     media_credit=fallback['source'].get('attribution') if fallback and media and media.source=='thewowdb' else None
     if media and media.source in ('thewowdb','foreverdb'):
@@ -35,8 +36,8 @@ def profile(market_id: MarketId,item_id: MarketId,user: User=Depends(identity),d
         if origin and origin['provider']!='blizzard':source={**origin,'observed_at':origin.get('retrieved_at')}
     return {'catalog':catalog,'catalog_revision':row.catalog_revision if row else 0,'contract_version':1,'item_id':item_id,'region':market.region,**metadata_name(row,item_id),
         'attributes':attributes,'source':source,'variant_notice':'Base item attributes; variant bonuses and enchantments are not inferred.',
-        'icon_url':f'/api/v1/items/{market.region}/{item_id}/icon?v={media.asset_hash}' if media and media.asset_hash else None,
-        'icon_source':{'provider':media.source,'url':media.source_url,'namespace':media.namespace,'observed_at':media.resolved_at,'payload_hash':media.asset_hash,'attribution':media_credit} if media and media.asset_hash else None,
+        'icon_url':f'/api/v1/items/{market.region}/{item_id}/icon?v={media.asset_hash}' if cached else None,
+        'icon_source':{'provider':media.source,'url':media.source_url,'namespace':media.namespace,'observed_at':media.resolved_at,'payload_hash':media.asset_hash,'attribution':media_credit} if cached else None,
         'media_status':media.status if media else 'pending','metadata_status':row.status if row else 'unresolved'}
 
 
@@ -82,7 +83,7 @@ def enrichment_status(user: User=Depends(admin),db: Session=Depends(session)):
     facts=db.scalar(select(func.count()).select_from(ItemMetadata).where(ItemMetadata.details.is_not(None)))
     community=db.scalar(select(func.count()).select_from(ItemMetadata).where(ItemMetadata.fallback.is_not(None)))
     media=list(db.execute(select(ItemMedia.status,func.count(),func.coalesce(func.sum(ItemMedia.byte_count),0)).group_by(ItemMedia.status)))
-    failures=db.execute(select(ItemMedia.region,ItemMedia.item_id,ItemMedia.status,ItemMedia.http_status,ItemMedia.checked_at,ItemMedia.retry_after).where(ItemMedia.status.in_(['error','missing','budget'])).order_by(ItemMedia.checked_at.desc()).limit(100))
+    failures=db.execute(select(ItemMedia.region,ItemMedia.item_id,ItemMedia.status,ItemMedia.http_status,ItemMedia.checked_at,ItemMedia.retry_after).where(ItemMedia.status.in_(['error','unavailable','missing','source_missing','budget'])).order_by(ItemMedia.checked_at.desc()).limit(100))
     from .models import Market, Observation, SnapshotStatistic
     ranked=select(Observation.market_id,Observation.snapshot_id,func.row_number().over(partition_by=Observation.market_id,order_by=(Observation.retrieved_at.desc(),Observation.id.desc())).label('position')).subquery()
     ids=select(Market.region,SnapshotStatistic.item_id).join(ranked,ranked.c.market_id==Market.id).join(SnapshotStatistic,SnapshotStatistic.snapshot_id==ranked.c.snapshot_id).where(ranked.c.position==1).distinct().subquery()

@@ -24,7 +24,7 @@ def test_catalogue_fetch_uses_exact_authenticated_conditional_endpoint():
 
     url, kwargs = fetch('foreverdb', 1, credential='fixtures-only', etag='"catalogue"',
                         offset=0, resource=RESOURCE, transport=transport)
-    assert url == 'https://foreverdb.net/api/v1/merchants-favor'
+    assert url == 'https://api.foreverdb.net/api/v1/merchants-favor'
     assert kwargs['authorization'] == 'Bearer fixtures-only'
     assert kwargs['conditional'] == {'If-None-Match': '"catalogue"'}
     assert kwargs['max_bytes'] == 1048576

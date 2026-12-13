@@ -280,6 +280,14 @@ def validate_credential_once(factory, *, at, fetcher):
                 from .metadata_providers import build_identity
                 build_identity(payload.get('meta', {}).get('build') or payload.get('data', {}).get('build'))
         category = None if status == 200 else error_category(status)
+        if ident == 'foreverdb' and status == 403:
+            try:
+                error = decode(body).get('error')
+                code = error.get('code') if isinstance(error, dict) else None
+                if code in ('website_unverified', 'key_revoked'):
+                    category = code
+            except (TypeError, ValueError):
+                pass
     except Exception:
         category = 'transport_or_schema'
     with factory.begin() as db:

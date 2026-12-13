@@ -1634,6 +1634,7 @@ a.secondary { display:inline-block; padding:10px 14px; border:1px solid var(--bo
 .research-heading { margin:0 0 12px; }
 .research-heading h1 { margin:4px 0 8px; }
 .research-heading h1 .item-name { font-size:inherit; }
+.research-listings-heading { display:flex; align-items:center; gap:8px; }
 .variant-identity { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; margin:12px 0; font-size:13px; color:var(--muted,#aa967a); }
 .variant-identity code { overflow-wrap:anywhere; max-width:100%; }
 .research-variants { margin:22px 0; }

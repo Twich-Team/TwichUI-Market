@@ -2,27 +2,105 @@
 import hashlib,json,re,struct,time
 from datetime import timedelta
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import urljoin,urlsplit
 from urllib.request import Request
-from urllib.error import HTTPError
+from urllib.error import HTTPError,URLError
 from sqlalchemy import JSON, cast, func,or_,select,text
 from .db import Session,now
 from .models import ItemMedia,ItemMetadata,MetadataSource,Market,Observation,SnapshotStatistic
 from .probe import opener
 from .item_attributes import valid_namespace
+from .security import aware
 
 MAX_ICON_BYTES=32768
 MAX_CACHE_BYTES=32*1024*1024
+MAX_ICON_REDIRECTS=3
+MISSING_STATUSES=frozenset((404,410))
+REDIRECT_STATUSES=frozenset((301,302,303,307,308))
+BLIZZARD_RENDER_HOSTS=frozenset(f'render-{region}.worldofwarcraft.com' for region in ('us','eu','kr','tw'))
+
+
+def artwork_origin(value):
+    if not isinstance(value,str) or len(value)>512 or not value.isascii():
+        return None
+    if any(ord(character)<=32 or ord(character)==127 or character=='\\' for character in value):
+        return None
+    try:
+        url=urlsplit(value)
+        if url.scheme!='https' or url.netloc.lower() not in (url.hostname,f'{url.hostname}:443') or url.query or url.fragment:
+            return None
+    except ValueError:
+        return None
+    icon_file=r'[A-Za-z0-9_-]+\.(?:jpg|png)'
+    if url.hostname=='render.worldofwarcraft.com':
+        if re.fullmatch(r'/(?:forever-)?(?:us|eu|kr|tw)/icons/56/'+icon_file,url.path):
+            return 'blizzard'
+    if url.hostname in BLIZZARD_RENDER_HOSTS and re.fullmatch(r'/icons/56/'+icon_file,url.path):
+        return 'blizzard'
+    if url.hostname=='foreverdb.net' and re.fullmatch(r'/icons/[0-9]+\.webp',url.path):
+        return 'foreverdb'
+    if url.hostname=='thewowdb.com' and re.fullmatch(r'/assets/icons/'+icon_file,url.path):
+        return 'thewowdb'
+    return None
 
 
 def icon_url(value,*,community=False,foreverdb=False):
-    if not isinstance(value,str) or len(value)>512:return False
-    url=urlsplit(value)
-    if url.scheme!='https' or url.username or url.password or url.port not in (None,443) or url.query or url.fragment:return False
-    if url.hostname=='render.worldofwarcraft.com':
-        return re.fullmatch(r'/(?:forever-)?(?:us|eu|kr|tw)/icons/56/[A-Za-z0-9_-]+\.(?:jpg|png)',url.path) is not None
-    if foreverdb and url.hostname=='foreverdb.net':return re.fullmatch(r'/icons/[0-9]+\.webp',url.path) is not None
-    return community and url.hostname=='thewowdb.com' and re.fullmatch(r'/assets/icons/[A-Za-z0-9_-]+\.(?:jpg|png)',url.path) is not None
+    origin=artwork_origin(value)
+    return origin=='blizzard' or (foreverdb and origin=='foreverdb') or (community and origin=='thewowdb')
+
+
+class ArtworkFailure(ValueError):
+    def __init__(self,outcome,status=None,headers=None):
+        self.outcome=outcome
+        self.status=status
+        self.headers=headers or {}
+        super().__init__(outcome)
+
+
+def artwork_http_failure(status,headers):
+    if status in MISSING_STATUSES:
+        outcome='missing'
+    elif status==429:
+        outcome='rate_limited'
+    elif status>=500 or status==408:
+        outcome='upstream_unavailable'
+    elif status in (401,403):
+        outcome='access_blocked'
+    else:
+        outcome='unexpected_status'
+    return ArtworkFailure(outcome,status,headers)
+
+
+def download_icon(url):
+    origin=artwork_origin(url)
+    if origin is None:
+        raise ArtworkFailure('invalid_artwork_url')
+    visited={url}
+    for hop in range(MAX_ICON_REDIRECTS+1):
+        # A new, unauthenticated GET passes through the configured proxy at each hop.
+        request=Request(url,headers={'User-Agent':'TwichUI-Market/0.1','Accept':'image/jpeg,image/png,image/webp'})
+        try:
+            response=opener.open(request,timeout=5)
+        except HTTPError as error:
+            response=error
+        with response:
+            metadata={'status':response.status,'mime':response.headers.get_content_type(),
+                'headers':{key:response.headers.get(key) for key in ('Retry-After','Date','X-RateLimit-Remaining','RateLimit-Remaining','RateLimit-Reset','RateLimit-Limit')}}
+            if response.status not in REDIRECT_STATUSES:
+                return metadata,response.read(MAX_ICON_BYTES+1) if response.status==200 else b''
+            location=response.headers.get('Location')
+            if not location or len(location)>512 or any(ord(character)<=32 or ord(character)==127 for character in location):
+                raise ArtworkFailure('blocked_redirect',response.status)
+            try:
+                destination=urljoin(url,location)
+            except ValueError:
+                raise ArtworkFailure('blocked_redirect',response.status) from None
+            if artwork_origin(destination)!=origin:
+                raise ArtworkFailure('blocked_redirect',response.status)
+            if destination in visited or hop==MAX_ICON_REDIRECTS:
+                raise ArtworkFailure('redirect_limit',response.status)
+            url=destination
+            visited.add(url)
 
 
 def image_type(data):
@@ -61,49 +139,107 @@ def image_type(data):
 
 
 def fetch_icon(url,*,community=False,foreverdb=False,factory=Session,region=None,item_id=None,attempt_id=None):
-    if not icon_url(url,community=community,foreverdb=foreverdb):raise ValueError('Untrusted icon destination')
-    def download():
-        # No token, credentials, cookies or redirects, including on artwork hosts.
-        try:response=opener.open(Request(url,headers={'User-Agent':'TwichUI-Market/0.1','Accept':'image/jpeg,image/png,image/webp'}),timeout=5)
-        except HTTPError as error:response=error
-        with response:
-            meta={'status':response.status,'mime':response.headers.get_content_type(),
-                'headers':{k:response.headers.get(k) for k in ('Retry-After','Date','X-RateLimit-Remaining','RateLimit-Remaining','RateLimit-Reset','RateLimit-Limit')}}
-            return meta,response.read(MAX_ICON_BYTES+1) if response.status==200 else b''
+    if not icon_url(url,community=community,foreverdb=foreverdb):
+        raise ArtworkFailure('invalid_artwork_url')
+    origin=artwork_origin(url)
     from .models import MetadataAttempt
     from .provider_rates import ProviderWaiting,reserved_request
     # Each image download is a separate invocation from media metadata. The
     # caller may supply the already committed missing-artwork reservation.
     if attempt_id is None:
         with factory.begin() as db:
-            attempt=MetadataAttempt(provider='foreverdb' if foreverdb else 'thewowdb' if community else 'blizzard',
+            attempt=MetadataAttempt(provider=origin,
                 region=region or 'us',item_id=item_id,kind='artwork',state='reserved',started_at=now())
             db.add(attempt);db.flush();attempt_id=attempt.id
-    status=None;deferred=False
+    status=None
+    outcome='transport_error'
     try:
-        if urlsplit(url).hostname in ('thewowdb.com','foreverdb.net'):
-            meta,data=reserved_request(factory,'foreverdb' if foreverdb else 'thewowdb',download)
+        if origin in ('thewowdb','foreverdb'):
+            meta,data=reserved_request(factory,origin,lambda:download_icon(url))
         else:
             # Public Blizzard artwork CDN is separate from its authenticated pool.
-            meta,data=download()
+            meta,data=download_icon(url)
         status=meta['status']
+        if status!=200:
+            raise artwork_http_failure(status,meta['headers'])
+        try:
+            mime=image_type(data)
+        except ValueError:
+            raise ArtworkFailure('invalid_artwork',status) from None
+        if meta['mime']!=mime:
+            raise ArtworkFailure('invalid_artwork',status)
+        outcome='image_returned'
+        return data,mime
     except ProviderWaiting:
-        deferred=True;raise
+        outcome='quota_deferred'
+        raise
+    except ArtworkFailure as error:
+        outcome,status=error.outcome,error.status
+        raise
+    except (URLError,TimeoutError,OSError) as error:
+        if isinstance(error,URLError) and str(error.reason).startswith('Tunnel connection failed: 403 '):
+            outcome,status='proxy_denied',403
+        raise ArtworkFailure(outcome,status) from None
     finally:
         with factory.begin() as db:
             attempt=db.get(MetadataAttempt,attempt_id)
-            attempt.state='deferred' if deferred else 'finished'
+            attempt.state='deferred' if outcome=='quota_deferred' else 'finished'
             attempt.completed_at,attempt.http_status=now(),status
-            attempt.outcome='quota_deferred' if deferred else 'image_returned' if status==200 else 'missing' if status==404 else 'rate_limited' if status==429 else 'unavailable'
-            attempt.returned_json,attempt.new_json='["icon"]' if status==200 else '[]','[]'
-    if meta['status']!=200:raise ValueError('Icon HTTP status')
-    mime=image_type(data)
-    if meta['mime']!=mime:raise ValueError('Icon type mismatch')
-    return data,mime
+            attempt.outcome=outcome
+            attempt.returned_json,attempt.new_json='["icon"]' if outcome=='image_returned' else '[]','[]'
+
+
+def retry_at_for_artwork(failure,headers,at,previous_wait,item):
+    from .provider_rates import retry_delay
+
+    if failure=='missing':
+        return at+timedelta(days=7)
+    initial=900
+    delay=max(initial,min(21600,2*previous_wait))
+    delay=max(delay+(item%60),retry_delay(headers.get('Retry-After'),at,headers.get('Date')))
+    return at+timedelta(seconds=delay)
+
+
+def latest_artwork_candidate(db,market,ready,blizzard_ready,at):
+    latest=select(Observation.snapshot_id).where(
+        Observation.market_id==market.id
+    ).order_by(Observation.retrieved_at.desc(),Observation.id.desc()).limit(1).scalar_subquery()
+    stat=SnapshotStatistic
+    cached_reference=select(MetadataSource.item_id).where(
+        MetadataSource.region==market.region,MetadataSource.item_id==stat.item_id,
+        MetadataSource.locale=='en_US',MetadataSource.provider.in_(ready),
+        cast(MetadataSource.source_json,JSON)['icon_url'].as_string().is_not(None),
+        or_(ItemMedia.status.is_distinct_from('source_missing'),MetadataSource.provider!=ItemMedia.source),
+    ).exists()
+    due=or_(ItemMedia.retry_after.is_(None),ItemMedia.retry_after<=at)
+    query=(select(stat.item_id)
+        .outerjoin(ItemMedia,(ItemMedia.region==market.region)&(ItemMedia.item_id==stat.item_id))
+        .outerjoin(ItemMetadata,(ItemMetadata.region==market.region)&(ItemMetadata.item_id==stat.item_id))
+        .where(stat.snapshot_id==latest,due,True if blizzard_ready else ItemMedia.data.is_(None)&cached_reference)
+        .group_by(stat.item_id,ItemMetadata.requested_at,ItemMedia.asset_hash,ItemMedia.retry_after)
+        .order_by(ItemMedia.asset_hash.is_not(None),ItemMetadata.requested_at.desc().nulls_last(),
+                  ItemMedia.retry_after.asc().nulls_first(),stat.item_id)
+        .limit(1))
+    return db.scalar(query)
+
+
+def stored_artwork_reference(db,region,item,row,artwork_ready,blizzard_ready):
+    if row and row.data:
+        return None
+    if row and blizzard_ready and row.status in ('unavailable','error','budget') and row.source=='blizzard' and icon_url(row.source_url):
+        return 'blizzard',{'icon_url':row.source_url,'build':row.namespace,'payload_hash':row.metadata_hash}
+    for ident in ('foreverdb','thewowdb'):
+        if ident not in artwork_ready or (row and row.status=='source_missing' and row.source==ident):
+            continue
+        source=db.get(MetadataSource,(region,item,'en_US',ident))
+        origin=json.loads(source.source_json) if source and source.source_json else {}
+        if icon_url(origin.get('icon_url'),foreverdb=ident=='foreverdb',community=ident=='thewowdb'):
+            return ident,origin
+    return None
 
 
 def resolve_media_once(factory=Session,client=None,*,at=None,image_fetch=fetch_icon,budget_guard=None,failure_guard=None):
-    from .worker import BlizzardClient,retry_seconds
+    from .worker import BlizzardClient,UpstreamFailure
     from .models import MetadataProvider, MetadataAttempt
     from .provider_rates import reserve_budget,observe,cooldown,ProviderWaiting,rate_view
     at=at or now();client=client or BlizzardClient()
@@ -114,19 +250,12 @@ def resolve_media_once(factory=Session,client=None,*,at=None,image_fetch=fetch_i
         ensure_providers(db)
         settings={p.provider:p for p in db.scalars(select(MetadataProvider))}
         ready={ident for ident,p in settings.items() if p.enabled and p.automatic and rate_view(p,at)['next_eligible_at']<=at}
+        blizzard=settings.get('blizzard')
+        blizzard_automatic=bool(blizzard and blizzard.enabled and blizzard.automatic)
         blizzard_ready='blizzard' in ready and getattr(client,'blocked_until',0)<=time.monotonic()
         artwork_ready=ready & {'foreverdb','thewowdb'}
         for market in db.scalars(select(Market).where(Market.enabled.is_(True),Market.verified.is_(True)).order_by(Market.id)):
-            latest=db.scalar(select(Observation).where(Observation.market_id==market.id).order_by(Observation.retrieved_at.desc(),Observation.id.desc()).limit(1))
-            if not latest:continue
-            stat=SnapshotStatistic
-            cached_reference=select(MetadataSource.item_id).where(MetadataSource.region==market.region,MetadataSource.item_id==stat.item_id,MetadataSource.locale=='en_US',MetadataSource.provider.in_(artwork_ready),cast(MetadataSource.source_json,JSON)['icon_url'].as_string().is_not(None)).exists()
-            # Missing current artwork first; valid cached bytes refresh only when
-            # their own interval is due. A committed short lease prevents races.
-            item=db.scalar(select(stat.item_id).outerjoin(ItemMedia,(ItemMedia.region==market.region)&(ItemMedia.item_id==stat.item_id))
-                .outerjoin(ItemMetadata,(ItemMetadata.region==market.region)&(ItemMetadata.item_id==stat.item_id))
-                .where(stat.snapshot_id==latest.snapshot_id,or_(ItemMedia.item_id.is_(None),ItemMedia.retry_after.is_(None),ItemMedia.retry_after<=at),True if blizzard_ready else ItemMedia.data.is_(None)&cached_reference)
-                .group_by(stat.item_id,ItemMetadata.requested_at,ItemMedia.asset_hash).order_by(ItemMedia.asset_hash.is_not(None),ItemMetadata.requested_at.desc().nulls_last(),stat.item_id).limit(1))
+            item=latest_artwork_candidate(db,market,artwork_ready,blizzard_ready,at)
             if item is not None:candidate=(market.region,item);break
         if candidate is None:return False
         region,item=candidate
@@ -137,16 +266,9 @@ def resolve_media_once(factory=Session,client=None,*,at=None,image_fetch=fetch_i
             if row is None:row=ItemMedia(region=region,item_id=item);db.add(row)
             row.status='budget';row.retry_after=at+timedelta(hours=1)
             return True
-        cached=None
-        # A valid primary icon is never replaced by a supplemental image.
-        if not had_icon:
-            for ident in ('foreverdb','thewowdb'):
-                provider=db.get(MetadataProvider,ident)
-                src=db.get(MetadataSource,(region,item,'en_US',ident))
-                origin=json.loads(src.source_json) if src and src.source_json else {}
-                if provider and ident in artwork_ready and icon_url(origin.get('icon_url'),foreverdb=ident=='foreverdb',community=ident=='thewowdb'):
-                    cached=(ident,origin);break
-        if not cached:
+        cached=stored_artwork_reference(db,region,item,row,artwork_ready,blizzard_ready)
+        uses_blizzard_quota=not cached or cached[0]=='blizzard'
+        if uses_blizzard_quota:
             if not blizzard_ready:return False
             if budget_guard:
                 if not budget_guard(db,at):return False
@@ -154,7 +276,11 @@ def resolve_media_once(factory=Session,client=None,*,at=None,image_fetch=fetch_i
                 provider=db.get(MetadataProvider,'blizzard',with_for_update=True)
                 if not provider.enabled or reserve_budget(provider,at):return False
         if row is None:row=ItemMedia(region=region,item_id=item);db.add(row)
-        row.retry_after=at+timedelta(seconds=120)
+        previous_wait=0
+        if row.status in ('unavailable','error') and row.retry_after and row.checked_at:
+            previous_wait=max(0,(aware(row.retry_after)-aware(row.checked_at)).total_seconds()-item%60)
+        lease_until=at+timedelta(seconds=120)
+        row.retry_after=lease_until
         attempt=MetadataAttempt(provider=cached[0] if cached else 'blizzard',region=region,item_id=item,
             kind='artwork' if cached else 'media',started_at=at,state='reserved',
             decision_json=json.dumps({'policy_version':1,'priority':5 if had_icon else 2,
@@ -162,55 +288,92 @@ def resolve_media_once(factory=Session,client=None,*,at=None,image_fetch=fetch_i
         db.add(attempt);db.flush();attempt_id=attempt.id
     # External I/O remains bounded; no SQL transaction holds the global image
     # lock. The committed retry timestamp owns this item across worker restarts.
-    data,mime,origin,status,headers=None,None,None,None,{}
+    ident=cached[0] if cached else 'blizzard'
+    data,mime,url,namespace,metadata_hash=None,None,None,None,None
+    status,headers,media_status,media_headers=None,{},None,{}
     started=monotonic();failure=None;sent=False
     try:
         if cached:
             ident,origin=cached;url=origin['icon_url']
+            namespace=origin.get('build');metadata_hash=origin.get('payload_hash')
             # fetch_icon owns the artwork provider's shared reservation. A quota
             # deferral is not an outbound request.
             sent=True
             if image_fetch is fetch_icon:data,mime=fetch_icon(url,foreverdb=ident=='foreverdb',community=ident=='thewowdb',factory=factory,region=region,item_id=item,attempt_id=attempt_id)
             else:data,mime=image_fetch(url)
-            namespace=origin.get('build');metadata_hash=origin.get('payload_hash');status=200
+            status=200
         else:
             sent=True
-            meta,body=client.fetch_item_media(region,item);status,headers=meta['status'],meta.get('headers',{})
-            if status!=200:raise ValueError('Media unavailable')
+            meta,body=client.fetch_item_media(region,item)
+            media_status,media_headers=meta['status'],meta.get('headers',{})
+            if media_status!=200:
+                raise artwork_http_failure(media_status,media_headers)
             if len(body)>262144:raise ValueError('Media metadata limit')
             payload=json.loads(body)
-            if payload.get('id')!=item:raise ValueError('Media identity mismatch')
-            namespace=headers.get('Battlenet-Namespace',f'static-forever-{region}')
+            if not isinstance(payload,dict) or payload.get('id')!=item:raise ValueError('Media identity mismatch')
+            namespace=media_headers.get('Battlenet-Namespace',f'static-forever-{region}')
             if not valid_namespace(namespace,region):raise ValueError('Media edition mismatch')
             assets=payload.get('assets')
             if not isinstance(assets,list) or len(assets)>20:raise ValueError('Invalid media assets')
-            url=next((a.get('value') for a in assets if isinstance(a,dict) and a.get('key')=='icon'),None)
-            if not icon_url(url):raise ValueError('Untrusted icon URL')
+            icon=next((a for a in assets if isinstance(a,dict) and a.get('key')=='icon'),None)
+            if icon is None:
+                raise ArtworkFailure('missing',media_status)
+            url=icon.get('value')
+            if not icon_url(url):
+                url=None
+                raise ArtworkFailure('invalid_artwork_url',media_status)
+            metadata_hash=hashlib.sha256(body).hexdigest()
             if image_fetch is fetch_icon:data,mime=fetch_icon(url,factory=factory,region=region,item_id=item)
             else:data,mime=image_fetch(url)
-            ident,metadata_hash='blizzard',hashlib.sha256(body).hexdigest()
+            status=200
         if image_type(data)!=mime:raise ValueError('Icon cache/type limit')
     except ProviderWaiting as error:
         sent=False;failure='quota_deferred';waiting=error.until
-    except Exception:
-        failure='missing' if status==404 else 'rate_limited' if status==429 else 'unavailable'
+    except ArtworkFailure as error:
+        failure,status,headers=error.outcome,error.status,error.headers
+    except UpstreamFailure as error:
+        status=media_status=error.status
+        headers=media_headers={'Retry-After':error.retry_after}
+        failure=artwork_http_failure(status,headers).outcome if status is not None else 'upstream_unavailable'
+    except (URLError,TimeoutError,OSError):
+        failure='transport_error'
+    except (ValueError,TypeError,AttributeError):
+        failure='invalid_artwork' if cached or status==200 else 'invalid_media'
     with factory.begin() as db:
+        if db.bind.dialect.name=='postgresql':
+            db.execute(text('SELECT pg_advisory_xact_lock(7140235)'))
         row=db.get(ItemMedia,(region,item),with_for_update=True)
         attempt=db.get(MetadataAttempt,attempt_id)
         received=at+timedelta(seconds=max(0,monotonic()-started))
-        if not cached:
+        if uses_blizzard_quota:
             provider=db.get(MetadataProvider,'blizzard',with_for_update=True)
-            observe(provider,status,headers,received,reserved_at=at)
-            if status in (401,402,403,429,503):cooldown(provider,status,headers,received)
-        attempt.state,attempt.completed_at,attempt.http_status='finished' if sent else 'deferred',received,status
+            observe(provider,media_status,media_headers,received,reserved_at=at)
+            if media_status in (401,402,403,429,503):cooldown(provider,media_status,media_headers,received)
+        if row is None or row.retry_after is None or aware(row.retry_after)!=lease_until:
+            attempt.state,attempt.completed_at,attempt.outcome='finished',received,'lease_expired'
+            return True
+        attempt.state,attempt.completed_at,attempt.http_status='finished' if sent else 'deferred',received,status if cached else media_status
         row.checked_at,row.http_status=at,status
         if data is not None and not failure:
             used=db.scalar(select(func.coalesce(func.sum(ItemMedia.byte_count),0)))
             if used-(row.byte_count or 0)+len(data)>MAX_CACHE_BYTES:failure='cache_budget'
         if failure:
             # Both bytes and availability survive a failed refresh.
-            row.status='available' if row.data else 'missing' if status==404 else 'error'
-            row.retry_after=waiting if failure=='quota_deferred' and waiting else at+timedelta(seconds=604800 if status==404 else max(900,retry_seconds(headers.get('Retry-After'),at)))
+            row.retry_after=retry_at_for_artwork(failure,headers,at,previous_wait,item)
+            if failure=='quota_deferred' and waiting:
+                row.retry_after=waiting
+            if not row.data:
+                # Try Blizzard after a supplemental provider explicitly reports
+                # no asset. A missing source is never counted as recovered.
+                fallback=bool(cached and ident!='blizzard' and failure=='missing' and blizzard_automatic)
+                row.status=('source_missing' if fallback else 'missing') if failure=='missing' else {
+                    'rate_limited':'unavailable','upstream_unavailable':'unavailable',
+                    'transport_error':'unavailable','cache_budget':'budget','quota_deferred':'pending',
+                }.get(failure,'error')
+                row.source,row.source_url=ident,url
+                row.namespace,row.metadata_hash=namespace,metadata_hash
+                if fallback:
+                    row.retry_after=at+timedelta(seconds=30)
             if failure_guard and not cached:failure_guard(db,status,headers,at)
             attempt.outcome=failure;attempt.new_json='[]';attempt.returned_json='[]'
         else:

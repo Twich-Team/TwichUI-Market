@@ -8,6 +8,8 @@ from .db import now
 from .item_attributes import QUALITIES, text
 from .probe import request
 
+FOREVERDB_API_ORIGIN = 'https://api.foreverdb.net'
+
 
 class IdentityMismatch(ValueError):
     """Item, edition or client-build evidence disagrees with the requested record."""
@@ -179,13 +181,14 @@ def fetch(provider, item_id, *, credential=None, etag=None, offset=None, validat
                 raise ValueError('Invalid ForeverDB resource')
             if type(offset) is not int or not 0 <= offset <= 100000:
                 raise ValueError('Invalid resource offset')
-            url = 'https://foreverdb.net/api/v1/' + resource
+            url = f'{FOREVERDB_API_ORIGIN}/api/v1/{resource}'
             if resource == RESOURCE:
                 if offset != 0: raise ValueError('Merchant’s Favor catalogue is unpaginated')
             else:
                 url += '?' + urlencode({'limit':20,'offset':offset})
         else:
-            url = 'https://foreverdb.net/api/v1/meta' if validate else f'https://foreverdb.net/api/v1/items/{item_id}'
+            path = 'meta' if validate else f'items/{item_id}'
+            url = f'{FOREVERDB_API_ORIGIN}/api/v1/{path}'
     else:
         url = f'https://thewowdb.com/api/v1/forever/item/{item_id}'
     return transport(url, authorization=f'Bearer {credential}' if credential else None,

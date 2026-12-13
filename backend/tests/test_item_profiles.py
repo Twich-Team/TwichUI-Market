@@ -1,13 +1,16 @@
 import base64,hashlib,json
 from datetime import timedelta
+from email.message import Message
+from io import BytesIO
+from urllib.error import URLError
 from sqlalchemy import select
 import pytest
 from market.db import now
 from market.ingest import ingest
 from market.item_attributes import attributes
-from market.item_media import image_type,icon_url,resolve_media_once
+from market.item_media import ArtworkFailure,fetch_icon,image_type,icon_url,resolve_media_once
 from market.metadata import store_metadata
-from market.models import ItemMedia,ItemMetadata,Market
+from market.models import ItemMedia,ItemMetadata,Market,MetadataAttempt,MetadataProvider,MetadataSource
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQpUAAAAASUVORK5CYII=')
 
 
@@ -52,6 +55,118 @@ def test_media_cache_independent_of_name_and_has_private_etag(owner,database):
     assert owner.get('/api/v1/items/us/25/icon',headers={'If-None-Match':response.headers['etag']}).status_code==304
     assert owner.get(f'/api/v1/markets/{ident}/item-profiles/25').json()['metadata_status']=='unresolved'
     with database() as db:assert db.get(ItemMedia,('us',25)).namespace=='static-1.60.1_70399-forever-us'
+
+
+class ArtworkResponse(BytesIO):
+    def __init__(self,status=200,*,body=b'',location=None,retry_after=None):
+        super().__init__(body)
+        self.status=status
+        self.headers=Message()
+        self.headers['Content-Type']='image/png'
+        if location:self.headers['Location']=location
+        if retry_after:self.headers['Retry-After']=retry_after
+
+
+def image_transport(monkeypatch,*responses):
+    from market.item_media import opener
+
+    calls=[]
+    pending=iter(responses)
+    def send(request,timeout):
+        calls.append(request.full_url)
+        assert timeout==5
+        assert not request.has_header('Authorization')
+        assert not request.has_header('Cookie')
+        result=next(pending)
+        if isinstance(result,Exception):
+            raise result
+        return result
+    monkeypatch.setattr(opener,'open',send)
+    return calls
+
+
+def test_artwork_cdn_redirects_use_only_credential_free_known_icon_destinations(database,monkeypatch):
+    legacy='https://render-us.worldofwarcraft.com/icons/56/example.png'
+    canonical='https://render.worldofwarcraft.com/us/icons/56/example.png'
+    final='https://render.worldofwarcraft.com/us/icons/56/renamed.png'
+    calls=image_transport(monkeypatch,ArtworkResponse(302,location=canonical),
+                          ArtworkResponse(307,location='renamed.png'),ArtworkResponse(body=PNG))
+    assert fetch_icon(legacy,factory=database)==(PNG,'image/png')
+    assert calls==[legacy,canonical,final]
+    with database() as db:
+        result=db.scalar(select(MetadataAttempt))
+        assert (result.outcome,result.http_status)==('image_returned',200)
+
+
+@pytest.mark.parametrize('location,outcome',[
+    ('https://example.org/icons/56/example.png','blocked_redirect'),
+    ('https://render.worldofwarcraft.com/us/icons/56/example.png','redirect_limit'),
+])
+def test_artwork_redirect_policy_does_not_request_unapproved_hops(database,monkeypatch,location,outcome):
+    url='https://render.worldofwarcraft.com/us/icons/56/example.png'
+    calls=image_transport(monkeypatch,ArtworkResponse(302,location=location))
+    with pytest.raises(ArtworkFailure,match=outcome):
+        fetch_icon(url,factory=database)
+    assert calls==[url]
+
+
+def test_proxy_denial_is_recorded_separately_from_authenticated_metadata(database,monkeypatch):
+    setup(database)
+    image_transport(monkeypatch,URLError(OSError('Tunnel connection failed: 403 Forbidden')))
+    at=now()
+    assert resolve_media_once(database,Client(),at=at)
+    with database() as db:
+        row=db.get(ItemMedia,('us',25))
+        assert (row.status,row.http_status)==('error',403)
+        evidence=db.execute(select(MetadataAttempt.kind,MetadataAttempt.http_status,MetadataAttempt.outcome)).all()
+        assert set(evidence)=={('media',200,'proxy_denied'),('artwork',403,'proxy_denied')}
+
+
+def test_temporary_artwork_failure_resumes_the_saved_url_without_fetching_metadata_again(owner,database,monkeypatch):
+    ident=setup(database)
+    calls=image_transport(monkeypatch,ArtworkResponse(503,retry_after='1800'),ArtworkResponse(body=PNG))
+    at=now()
+    media=Client()
+    assert resolve_media_once(database,media,at=at)
+    assert not resolve_media_once(database,Client(),at=at+timedelta(minutes=29))
+    with database() as db:
+        row=db.get(ItemMedia,('us',25))
+        assert (row.status,row.http_status,row.source_url)==('unavailable',503,media.url)
+    restarted_client=Client()
+    assert resolve_media_once(database,restarted_client,at=at+timedelta(minutes=30))
+    assert media.calls==1 and restarted_client.calls==0
+    assert calls==[media.url,media.url]
+    expected=f'/api/v1/items/us/25/icon?v={hashlib.sha256(PNG).hexdigest()}'
+    assert owner.get(f'/api/v1/markets/{ident}/catalogue?q=25').json()['items'][0]['icon_url']==expected
+    assert owner.get(f'/api/v1/markets/{ident}/item-profiles/25').json()['icon_url']==expected
+    assert owner.get(expected).content==PNG
+
+
+def test_missing_supplemental_artwork_falls_back_to_blizzard(database):
+    from market.metadata_recovery import ensure_providers
+
+    setup(database)
+    missing='https://foreverdb.net/icons/25.webp'
+    with database.begin() as db:
+        ensure_providers(db)
+        provider=db.get(MetadataProvider,'foreverdb')
+        provider.enabled=provider.automatic=True
+        db.add(MetadataSource(region='us',item_id=25,provider='foreverdb',source_json=json.dumps({'icon_url':missing})))
+    calls=[]
+    def fetch(url):
+        calls.append(url)
+        if url==missing:
+            raise ArtworkFailure('missing',404)
+        return PNG,'image/png'
+    at=now()
+    media=Client()
+    assert resolve_media_once(database,media,at=at,image_fetch=fetch)
+    assert not resolve_media_once(database,media,at=at+timedelta(seconds=10),image_fetch=fetch)
+    assert resolve_media_once(database,media,at=at+timedelta(seconds=31),image_fetch=fetch)
+    assert calls==[missing,media.url]
+    with database() as db:
+        row=db.get(ItemMedia,('us',25))
+        assert (row.status,row.source,row.data)==('available','blizzard',PNG)
 
 
 @pytest.mark.parametrize('url',['http://render.worldofwarcraft.com/us/icons/56/a.jpg','https://render.worldofwarcraft.com.evil.test/us/icons/56/a.jpg','https://user:secret@render.worldofwarcraft.com/us/icons/56/a.jpg','https://127.0.0.1/icon.jpg','https://render.worldofwarcraft.com/us/icons/56/a.svg','https://render.worldofwarcraft.com:8443/us/icons/56/a.jpg','https://render.worldofwarcraft.com/us/icons/56/a.jpg?token=secret'])

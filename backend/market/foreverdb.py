@@ -6,7 +6,7 @@ price inference. Related resource imports reuse the versioned item source catalo
 import json
 import math
 import re
-from .metadata_providers import IdentityMismatch, build_identity, decode, plain, source
+from .metadata_providers import FOREVERDB_API_ORIGIN, IdentityMismatch, build_identity, decode, plain, source
 
 MAPPING_VERSION = 2
 PROFESSIONS = ('alchemy','blacksmithing','enchanting','engineering','leatherworking','tailoring','herbalism','mining','skinning','cooking','first-aid','fishing')
@@ -55,7 +55,7 @@ def envelope(body, *, at=None, resource):
     build=build_identity(meta.get('build'))
     origin=source('foreverdb',body,build=build,confidence='client_record_unverified',at=at,
         attribution={'text':'Data from ForeverDB.net','url':'https://foreverdb.net'},
-        url='https://foreverdb.net/api/v1/'+resource)
+        url=f'{FOREVERDB_API_ORIGIN}/api/v1/{resource}')
     origin.update(resource=resource,mapping_version=MAPPING_VERSION,current_build=build)
     return row,meta,origin
 
