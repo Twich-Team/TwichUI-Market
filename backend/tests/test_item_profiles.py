@@ -8,7 +8,7 @@ import pytest
 from market.db import now
 from market.ingest import ingest
 from market.item_attributes import attributes
-from market.item_media import ArtworkFailure,fetch_icon,image_type,icon_url,resolve_media_once
+from market.item_media import ArtworkFailure,fetch_icon,image_type,icon_url,resolve_media_once,reuse_current_artwork
 from market.metadata import store_metadata
 from market.models import ItemMedia,ItemMetadata,Market,MetadataAttempt,MetadataProvider,MetadataSource
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQpUAAAAASUVORK5CYII=')
@@ -167,6 +167,40 @@ def test_missing_supplemental_artwork_falls_back_to_blizzard(database):
     with database() as db:
         row=db.get(ItemMedia,('us',25))
         assert (row.status,row.source,row.data)==('available','blizzard',PNG)
+
+
+def test_backfill_reuses_verified_bytes_only_for_the_same_provider_asset(database):
+    from market.metadata_recovery import ensure_providers
+
+    market_id=setup(database)
+    at=now()
+    url='https://foreverdb.net/icons/123.webp'
+    resolved=at-timedelta(hours=3)
+    expires=at+timedelta(days=6)
+    with database.begin() as db:
+        ensure_providers(db)
+        provider=db.get(MetadataProvider,'foreverdb')
+        provider.enabled=provider.automatic=True
+        listings=[{'id':item,'item':{'id':item},'quantity':1,'buyout':100} for item in range(25,29)]
+        ingest(db,market_id,json.dumps({'auctions':listings}).encode(),request_key='artwork-reuse',
+               retrieved_at=at,synthetic=True)
+        db.add(ItemMedia(region='us',item_id=25,source='foreverdb',source_url=url,status='available',
+            content_type='image/png',data=PNG,byte_count=len(PNG),asset_hash=hashlib.sha256(PNG).hexdigest(),
+            resolved_at=resolved,retry_after=expires))
+        db.add(ItemMedia(region='us',item_id=28,retry_after=at+timedelta(seconds=120)))
+        for item,reference in ((26,url),(27,'https://foreverdb.net/icons/124.webp'),(28,url)):
+            db.add(MetadataSource(region='us',item_id=item,provider='foreverdb',status='available',
+                source_json=json.dumps({'icon_url':reference,'payload_hash':f'item-data-{item}'})))
+    assert reuse_current_artwork(database,at=at)==1
+    assert reuse_current_artwork(database,at=at)==0
+    with database() as db:
+        row=db.get(ItemMedia,('us',26))
+        assert (row.status,row.data,row.source_url,row.metadata_hash)==('available',PNG,url,'item-data-26')
+        assert row.resolved_at.replace(tzinfo=resolved.tzinfo)==resolved
+        assert row.retry_after.replace(tzinfo=expires.tzinfo)==expires
+        assert db.get(ItemMedia,('us',27)) is None
+        assert db.get(ItemMedia,('us',28)).data is None
+        assert db.scalar(select(MetadataAttempt)).outcome=='cached_artwork_reused'
 
 
 @pytest.mark.parametrize('url',['http://render.worldofwarcraft.com/us/icons/56/a.jpg','https://render.worldofwarcraft.com.evil.test/us/icons/56/a.jpg','https://user:secret@render.worldofwarcraft.com/us/icons/56/a.jpg','https://127.0.0.1/icon.jpg','https://render.worldofwarcraft.com/us/icons/56/a.svg','https://render.worldofwarcraft.com:8443/us/icons/56/a.jpg','https://render.worldofwarcraft.com/us/icons/56/a.jpg?token=secret'])

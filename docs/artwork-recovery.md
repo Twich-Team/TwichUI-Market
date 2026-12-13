@@ -24,6 +24,14 @@ provider pacing and quotas. Each worker handles one artwork request at a time.
 A retry can reuse a previously verified Blizzard media reference and does not
 have to request its metadata again.
 
+When a current item has a verified supplemental reference to an asset already
+cached for the same provider and region, the worker can reuse the bytes
+without a new provider request. It checks the exact source URL, stored digest,
+age and available cache capacity, then reuses at most 64 records per tick.
+The copied record retains the original upstream validation time and refresh
+deadline. The initial production snapshot had 5,303 ForeverDB references to
+863 distinct URLs.
+
 | Item artwork state | Evidence and action |
 | --- | --- |
 | `available` | Validated image bytes and digest are committed. A failed refresh preserves them. |
@@ -47,9 +55,9 @@ items separately. The coverage goal is 99% for items with upstream artwork.
 A temporarily failed or untried request remains unresolved when measuring
 that goal.
 
-Backfill runs automatically at the existing quotas. For a backlog of roughly
-5,900 items, a 200-request-per-hour ForeverDB budget means completion takes
-longer than a single deployment window. Marketplace metadata and other
-ForeverDB work also share the budget. Track progress, cache size and error
+Backfill runs automatically at the existing quotas. At 200 requests per hour,
+863 ForeverDB assets would take over four hours if downloading each one once.
+Already cached files reduce that work. Marketplace metadata and other
+ForeverDB work share the same budget. Track progress, cache size and error
 reasons in the authenticated item-enrichment endpoint and Market operational
 health.

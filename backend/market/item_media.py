@@ -5,7 +5,8 @@ from time import monotonic
 from urllib.parse import urljoin,urlsplit
 from urllib.request import Request
 from urllib.error import HTTPError,URLError
-from sqlalchemy import JSON, cast, func,or_,select,text
+from sqlalchemy import JSON, cast, func,or_,select,text,type_coerce
+from sqlalchemy.orm import aliased
 from .db import Session,now
 from .models import ItemMedia,ItemMetadata,MetadataSource,Market,Observation,SnapshotStatistic
 from .probe import opener
@@ -15,6 +16,7 @@ from .security import aware
 MAX_ICON_BYTES=32768
 MAX_CACHE_BYTES=32*1024*1024
 MAX_ICON_REDIRECTS=3
+REUSE_BATCH_SIZE=64
 MISSING_STATUSES=frozenset((404,410))
 REDIRECT_STATUSES=frozenset((301,302,303,307,308))
 BLIZZARD_RENDER_HOSTS=frozenset(f'render-{region}.worldofwarcraft.com' for region in ('us','eu','kr','tw'))
@@ -200,22 +202,103 @@ def retry_at_for_artwork(failure,headers,at,previous_wait,item):
     return at+timedelta(seconds=delay)
 
 
-def latest_artwork_candidate(db,market,ready,blizzard_ready,at):
-    latest=select(Observation.snapshot_id).where(
-        Observation.market_id==market.id
+def latest_snapshot(market_id):
+    return select(Observation.snapshot_id).where(
+        Observation.market_id==market_id
     ).order_by(Observation.retrieved_at.desc(),Observation.id.desc()).limit(1).scalar_subquery()
+
+
+def source_artwork_url(db):
+    source=MetadataSource.source_json
+    document=cast(source,JSON) if db.bind.dialect.name=='postgresql' else type_coerce(source,JSON)
+    return document['icon_url'].as_string()
+
+
+def reuse_current_artwork(factory=Session,*,at=None):
+    """Reuse verified bytes only for an identical provider reference in the same region."""
+    from .models import MetadataAttempt,MetadataProvider
+
+    at=at or now()
+    copied=0
+    with factory.begin() as db:
+        if db.bind.dialect.name=='postgresql' and not db.scalar(text('SELECT pg_try_advisory_xact_lock(7140235)')):
+            return 0
+        used=db.scalar(select(func.coalesce(func.sum(ItemMedia.byte_count),0)))
+        artwork_providers=('foreverdb','thewowdb')
+        if used>=MAX_CACHE_BYTES:
+            return 0
+        for market in db.scalars(select(Market).where(Market.enabled.is_(True),Market.verified.is_(True)).order_by(Market.id)):
+            items=select(SnapshotStatistic.item_id).where(
+                SnapshotStatistic.snapshot_id==latest_snapshot(market.id)
+            ).distinct().subquery()
+            donor=aliased(ItemMedia)
+            target=aliased(ItemMedia)
+            recent=select(ItemMedia.source,ItemMedia.source_url,func.min(ItemMedia.item_id).label('item_id')).where(
+                ItemMedia.region==market.region,ItemMedia.source.in_(artwork_providers),
+                ItemMedia.data.is_not(None),ItemMedia.asset_hash.is_not(None),ItemMedia.byte_count>0,
+                ItemMedia.status=='available',ItemMedia.resolved_at>=at-timedelta(days=7),
+                ItemMedia.retry_after>at,
+            ).group_by(ItemMedia.source,ItemMedia.source_url).subquery()
+            reference=source_artwork_url(db)
+            candidates=(select(items.c.item_id,MetadataSource.source_json,donor)
+                .join(MetadataSource,(MetadataSource.region==market.region)&(MetadataSource.item_id==items.c.item_id)
+                      &(MetadataSource.locale=='en_US')&(MetadataSource.status=='available'))
+                .join(MetadataProvider,(MetadataProvider.provider==MetadataSource.provider)
+                      &MetadataProvider.enabled.is_(True)&MetadataProvider.automatic.is_(True))
+                .join(recent,(recent.c.source==MetadataSource.provider)&(recent.c.source_url==reference))
+                .join(donor,(donor.region==market.region)&(donor.item_id==recent.c.item_id))
+                .outerjoin(target,(target.region==market.region)&(target.item_id==items.c.item_id))
+                .where(target.data.is_(None),or_(target.retry_after.is_(None),target.retry_after<=at))
+                .order_by(items.c.item_id,MetadataSource.provider)
+                .limit(REUSE_BATCH_SIZE-copied))
+            for item,source_json,source in db.execute(candidates):
+                row=db.get(ItemMedia,(market.region,item))
+                if row and row.data:
+                    continue
+                if used+source.byte_count>MAX_CACHE_BYTES:
+                    continue
+                origin=json.loads(source_json)
+                if not icon_url(source.source_url,foreverdb=source.source=='foreverdb',community=source.source=='thewowdb'):
+                    continue
+                if len(source.data)!=source.byte_count or hashlib.sha256(source.data).hexdigest()!=source.asset_hash:
+                    continue
+                try:
+                    if image_type(source.data)!=source.content_type:
+                        continue
+                except ValueError:
+                    continue
+                if row is None:
+                    row=ItemMedia(region=market.region,item_id=item)
+                    db.add(row)
+                row.status,row.source,row.source_url='available',source.source,source.source_url
+                row.namespace,row.metadata_hash=origin.get('build'),origin.get('payload_hash')
+                row.data,row.byte_count,row.content_type=source.data,source.byte_count,source.content_type
+                row.asset_hash,row.resolved_at,row.retry_after=source.asset_hash,source.resolved_at,source.retry_after
+                row.checked_at,row.http_status=at,None
+                db.add(MetadataAttempt(provider=row.source,region=row.region,item_id=item,kind='artwork',
+                    state='finished',started_at=at,completed_at=at,outcome='cached_artwork_reused',
+                    returned_json='["icon"]',new_json='["icon"]'))
+                used+=source.byte_count
+                copied+=1
+            if copied>=REUSE_BATCH_SIZE:
+                break
+    return copied
+
+
+def latest_artwork_candidate(db,market,ready,blizzard_ready,at):
     stat=SnapshotStatistic
     cached_reference=select(MetadataSource.item_id).where(
         MetadataSource.region==market.region,MetadataSource.item_id==stat.item_id,
         MetadataSource.locale=='en_US',MetadataSource.provider.in_(ready),
-        cast(MetadataSource.source_json,JSON)['icon_url'].as_string().is_not(None),
+        source_artwork_url(db).is_not(None),
         or_(ItemMedia.status.is_distinct_from('source_missing'),MetadataSource.provider!=ItemMedia.source),
     ).exists()
     due=or_(ItemMedia.retry_after.is_(None),ItemMedia.retry_after<=at)
     query=(select(stat.item_id)
         .outerjoin(ItemMedia,(ItemMedia.region==market.region)&(ItemMedia.item_id==stat.item_id))
         .outerjoin(ItemMetadata,(ItemMetadata.region==market.region)&(ItemMetadata.item_id==stat.item_id))
-        .where(stat.snapshot_id==latest,due,True if blizzard_ready else ItemMedia.data.is_(None)&cached_reference)
+        .where(stat.snapshot_id==latest_snapshot(market.id),due,
+               True if blizzard_ready else ItemMedia.data.is_(None)&cached_reference)
         .group_by(stat.item_id,ItemMetadata.requested_at,ItemMedia.asset_hash,ItemMedia.retry_after)
         .order_by(ItemMedia.asset_hash.is_not(None),ItemMetadata.requested_at.desc().nulls_last(),
                   ItemMedia.retry_after.asc().nulls_first(),stat.item_id)
