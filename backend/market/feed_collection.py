@@ -77,7 +77,7 @@ def validate_response_identity(market, feed, payload):
 
 
 def capture_feed(db, market, feed, client, at, staged, *, force_refresh):
-    from .worker import UpstreamFailure, retry_seconds
+    from .worker import UpstreamFailure, collection_retry_delay
     check = FeedCheck(market_id=market.id, source_kind=feed.source_kind, checked_at=at, status='failed')
     db.add(check)
     feed.last_check = at
@@ -98,6 +98,8 @@ def capture_feed(db, market, feed, client, at, staged, *, force_refresh):
         meta, body = client.fetch(transport)
         check.http_status, check.payload_bytes = meta['status'], len(body)
         if meta['status'] == 200:
+            if len(body) > MAX_PAYLOAD:
+                raise ValueError('Payload byte bound')
             validation = Validation()
             headers = meta['headers']
             if headers.get('Battlenet-Namespace') != f'dynamic-forever-{market.region}':
@@ -146,8 +148,8 @@ def capture_feed(db, market, feed, client, at, staged, *, force_refresh):
         if check.validation_status is None:
             check.validation_status = 'rejected' if check.http_status == 200 else 'unavailable'
         check.error = feed.last_error = reason
-        retry = retry_seconds(error.retry_after, at) if isinstance(error, UpstreamFailure) else 0
-        feed.retry_after = at + timedelta(seconds=max(300, min(300 * 2**min(feed.failures - 1, 8), 86400), retry))
+        delay = collection_retry_delay(error, feed.failures, at, http_status=check.http_status)
+        feed.retry_after = at + timedelta(seconds=delay)
     if validation is not None:
         validation.record(check)
     db.flush()

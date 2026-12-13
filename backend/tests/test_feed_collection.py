@@ -591,3 +591,20 @@ def test_large_verified_feeds_replay_from_capture_and_batch_coverage(database, m
         assert db.scalar(select(func.count()).select_from(Listing)) == 4
         assert db.scalar(select(func.sum(SnapshotStatistic.listing_count))) == 4
         assert db.scalar(select(CollectionRun.validation_status)) == 'accepted'
+
+
+def test_unified_feed_caps_content_validation_backoff(database):
+    at = configure(database)
+    assert collect_once(database, Client(), at=at)
+    with database.begin() as db:
+        db.get(MarketFeed, (2, 'auctions')).failures = 9
+
+    entry = row(25, 1, kind='auctions')
+    rejected = Client(auctions=[entry, {**entry, 'quantity': 2}])
+    failed_at = at + timedelta(minutes=5)
+    assert collect_once(database, rejected, at=failed_at)
+    with database() as db:
+        feed = db.get(MarketFeed, (2, 'auctions'))
+        assert feed.retry_after == failed_at + timedelta(minutes=30)
+        assert feed.failures == 10
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
