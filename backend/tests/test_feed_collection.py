@@ -568,3 +568,26 @@ def test_failed_publication_refreshes_both_captures(database):
     assert all(call[3:] == (None, None) for call in recovered.calls)
     with database() as db:
         assert db.scalar(select(func.count()).select_from(Observation)) == 1
+
+
+def test_large_verified_feeds_replay_from_capture_and_batch_coverage(database, monkeypatch):
+    from market import feed_collection
+
+    at = configure(database)
+    monkeypatch.setattr(feed_collection, 'MAX_STAGED_LISTINGS', 0)
+    monkeypatch.setattr(feed_collection, 'BATCH_SIZE', 1)
+    read_snapshot = feed_collection.read_snapshot
+    calls = []
+
+    def record_read(body, kind, validation, **options):
+        calls.append(kind)
+        return read_snapshot(body, kind, validation, **options)
+
+    monkeypatch.setattr(feed_collection, 'read_snapshot', record_read)
+    assert collect_once(database, Client(), at=at)
+    assert calls == ['auctions', 'commodities', 'auctions', 'commodities']
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(ItemSourceCoverage)) == 3
+        assert db.scalar(select(func.count()).select_from(Listing)) == 4
+        assert db.scalar(select(func.sum(SnapshotStatistic.listing_count))) == 4
+        assert db.scalar(select(CollectionRun.validation_status)) == 'accepted'

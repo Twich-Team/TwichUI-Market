@@ -9,15 +9,16 @@ import json
 import re
 import uuid
 from io import BytesIO
+from itertools import batched
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
-from sqlalchemy import delete, select, tuple_
+from sqlalchemy import delete, insert, select, tuple_
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import defer
 from .auction_payload import MAX_PAYLOAD
 from .db import now
-from .ingest import (VALIDATION_COUNTS, SnapshotValidationError, Validation, canonical,
+from .ingest import (BATCH_SIZE, VALIDATION_COUNTS, SnapshotValidationError, Validation, canonical,
                      group_listings, listing_digest, read_snapshot, record_daily,
                      write_listings, write_statistics)
 from .models import (FeedCapture, FeedCheck, ItemSourceCoverage, Listing, MarketFeed,
@@ -25,6 +26,9 @@ from .models import (FeedCapture, FeedCheck, ItemSourceCoverage, Listing, Market
 from .security import aware
 
 KINDS = ('auctions', 'commodities')
+# Retain small normalized feeds to avoid a second parse. Large feeds are
+# replayed from their checksummed captures one at a time during publication.
+MAX_STAGED_LISTINGS = 25_000
 
 
 def verified_identity(market, feed):
@@ -115,7 +119,8 @@ def capture_feed(db, market, feed, client, at, staged, *, force_refresh):
                 capture.payload_retained_at = at
             feed.capture_id = capture.id
             feed.last_modified, feed.etag = headers.get('Last-Modified'), headers.get('ETag')
-            staged[capture.id] = rows
+            if len(rows) <= MAX_STAGED_LISTINGS:
+                staged[capture.id] = rows
             check.status = 'collected'
         elif meta['status'] == 304:
             if feed.capture_id is None:
@@ -187,17 +192,23 @@ def publish(db, market, checks, at, staged):
             # New coverage is recorded only for genuinely observed commodity
             # identities. Ordinary historical absence behavior stays unchanged.
             if capture.source_kind == 'commodities':
-                existing = set(db.execute(select(ItemSourceCoverage.item_id, ItemSourceCoverage.variant_key).where(
-                    ItemSourceCoverage.market_id == market.id)))
-                additions = sorted(groups.keys() - existing)
-                for offset in range(0, len(additions), 1000):
+                for batch in batched(groups, BATCH_SIZE):
+                    existing = set(db.execute(select(ItemSourceCoverage.item_id, ItemSourceCoverage.variant_key).where(
+                        ItemSourceCoverage.market_id == market.id,
+                        tuple_(ItemSourceCoverage.item_id, ItemSourceCoverage.variant_key).in_(batch))))
+                    additions = [key for key in batch if key not in existing]
+                    if not additions:
+                        continue
                     prior = db.scalar(select(SnapshotStatistic.item_id).join(Snapshot, Snapshot.id==SnapshotStatistic.snapshot_id).where(
                         Snapshot.market_id==market.id, SnapshotStatistic.source_kind=='auctions',
-                        tuple_(SnapshotStatistic.item_id, SnapshotStatistic.variant_key).in_(additions[offset:offset+1000])).limit(1))
-                    if prior is not None: raise ValueError('Unverified historical source transition')
-                db.add_all([ItemSourceCoverage(market_id=market.id, item_id=item, variant_key=variant,
-                    source_kind='commodities', first_observed_at=capture.observed_at)
-                    for item, variant in additions])
+                        tuple_(SnapshotStatistic.item_id, SnapshotStatistic.variant_key).in_(additions)).limit(1))
+                    if prior is not None:
+                        raise ValueError('Unverified historical source transition')
+                    db.execute(insert(ItemSourceCoverage), [
+                        dict(market_id=market.id, item_id=item, variant_key=variant,
+                             source_kind='commodities', first_observed_at=capture.observed_at)
+                        for item, variant in additions
+                    ])
             del rows, groups
     snapshot.raw_retained = snapshot.statistics_retained = True
     manifest = [{'source_kind': c.source_kind, 'check_id': check.id, 'capture_id': c.id,
