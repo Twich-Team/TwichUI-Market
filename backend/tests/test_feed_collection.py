@@ -435,3 +435,136 @@ def test_clearing_unified_flag_cannot_publish_regular_only_false_zero(owner,data
         assert 'compatible collector' in db.get(Market,2).last_error
     view=owner.get('/api/v1/markets').json()['markets'][0]
     assert view['coverage_status']=='partial' and view['freshness']=='stale'
+
+
+def test_identical_duplicate_is_counted_once_with_the_same_snapshot_identity(database):
+    at = configure(database)
+    regular = row(25, 1, quantity=2, price=999, kind='auctions')
+    assert collect_once(database, Client(auctions=[regular]), at=at)
+    reordered = dict(reversed(list(regular.items())))
+    assert collect_once(database, Client(auctions=[reordered, regular]), at=at + timedelta(minutes=5))
+    with database() as db:
+        observations = list(db.scalars(select(Observation).order_by(Observation.id)))
+        assert observations[0].snapshot_id == observations[1].snapshot_id
+        stat = db.scalar(select(SnapshotStatistic).where(SnapshotStatistic.item_id == 25))
+        assert (stat.listing_count, stat.supply, stat.priced_supply, stat.recent_price) == (1, 2, 2, 500)
+        capture = db.get(FeedCapture, db.get(MarketFeed, (2, 'auctions')).capture_id)
+        assert capture.listing_count == 1
+        run = db.scalar(select(CollectionRun).order_by(CollectionRun.id.desc()).limit(1))
+        assert (run.status, run.validation_status, run.identical_duplicates) == ('collected', 'accepted', 1)
+        assert (run.conflicting_duplicates, run.malformed_records, run.rejected_records) == (0, 0, 0)
+        assert run.payload_bytes > 0
+        check = db.scalar(select(FeedCheck).where(FeedCheck.source_kind == 'auctions')
+                          .order_by(FeedCheck.id.desc()).limit(1))
+        assert check.identical_duplicates == 1
+
+
+@pytest.mark.parametrize(('changes', 'conflicts', 'malformed'), [
+    ({'buyout': 1234}, 1, 0),
+    ({'unexpected_upstream_field': 'different'}, 1, 0),
+    ({'quantity': 0}, 0, 1),
+])
+def test_invalid_records_preserve_latest_snapshot_and_retry_without_validators(database, changes, conflicts, malformed):
+    at = configure(database)
+    assert collect_once(database, Client(), at=at)
+    with database() as db:
+        market = db.get(Market, 2)
+        accepted_source_time = market.last_modified
+        accepted_feed = db.get(MarketFeed, (2, 'auctions')).capture_id
+    candidate = row(25, 2, kind='auctions')
+    invalid = Client(auctions=[candidate, {**candidate, **changes}])
+    assert collect_once(database, invalid, at=at + timedelta(minutes=5))
+    with database() as db:
+        run = db.scalar(select(CollectionRun).order_by(CollectionRun.id.desc()).limit(1))
+        assert (run.status, run.http_status, run.validation_status) == ('partial', 200, 'rejected')
+        assert (run.conflicting_duplicates, run.malformed_records, run.rejected_records) == (conflicts, malformed, 2)
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
+        assert db.get(Market, 2).last_modified == accepted_source_time
+        feed = db.get(MarketFeed, (2, 'auctions'))
+        assert feed.capture_id == accepted_feed and feed.etag == '"auctions"'
+
+    unexpected_304 = Client(statuses={'auctions': 304, 'commodities': 304})
+    assert collect_once(database, unexpected_304, at=at + timedelta(minutes=10))
+    assert unexpected_304.calls[0][3:] == (None, None)
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
+        assert db.get(MarketFeed, (2, 'auctions')).failures == 2
+
+    class Repaired(Client):
+        def fetch(self, market):
+            meta, body = super().fetch(market)
+            meta['headers']['Last-Modified'] = 'Tue, 17 Nov 2026 13:00:00 GMT'
+            return meta, body
+
+    repaired = Repaired(auctions=[candidate])
+    assert collect_once(database, repaired, at=at + timedelta(minutes=20))
+    assert repaired.calls[0][3:] == (None, None)
+    with database() as db:
+        latest = db.scalar(select(Observation).order_by(Observation.id.desc()).limit(1))
+        assert db.scalar(select(func.count()).select_from(Observation)) == 2
+        assert db.get(MarketFeed, (2, 'auctions')).failures == 0
+        assert latest.upstream_modified == 'Tue, 17 Nov 2026 13:00:00 GMT'
+
+
+def test_truncated_source_after_valid_rows_cannot_publish_partial_data(database):
+    at = configure(database)
+
+    class Truncated(Client):
+        def fetch(self, market):
+            meta, body = super().fetch(market)
+            return meta, body[:-1] if market.source_kind == 'auctions' else body
+
+    assert collect_once(database, Truncated(), at=at)
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Observation)) == 0
+        assert db.scalar(select(func.count()).select_from(Listing)) == 0
+        assert db.get(Market, 2).last_modified is None
+
+
+def test_publication_interruption_rolls_back_raw_rows_receipts_and_markers(database, monkeypatch):
+    from market import feed_collection
+
+    at = configure(database)
+    assert collect_once(database, Client(), at=at)
+    with database() as db:
+        original = db.scalar(select(Observation))
+        observation_id = original.id
+        snapshot_id = original.snapshot_id
+        postgres = db.bind.dialect.name == 'postgresql'
+
+    write_listings = feed_collection.write_listings
+
+    def interrupt(db, candidate_snapshot, source_kind, rows):
+        write_listings(db, candidate_snapshot, source_kind, rows)
+        if postgres:
+            with database() as reader:
+                assert reader.scalar(select(Observation.id)) == observation_id
+                assert set(reader.scalars(select(Listing.snapshot_id))) == {snapshot_id}
+        raise KeyboardInterrupt
+
+    candidate = Client(auctions=[row(25, 2, price=2500, kind='auctions')])
+    with monkeypatch.context() as patch:
+        patch.setattr(feed_collection, 'write_listings', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            collect_once(database, candidate, at=at + timedelta(minutes=5))
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
+        assert db.scalar(select(func.count()).select_from(CollectionRun)) == 1
+        assert db.scalar(select(func.count()).select_from(Snapshot)) == 1
+        assert db.scalar(select(func.count()).select_from(FeedCapture)) == 2
+
+    assert collect_once(database, candidate, at=at + timedelta(minutes=5))
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Observation)) == 2
+        assert db.scalar(select(func.count()).select_from(Snapshot)) == 2
+
+
+def test_failed_publication_refreshes_both_captures(database):
+    at = configure(database)
+    collisions = Client(commodities=[row(4306, 1)])
+    assert collect_once(database, collisions, at=at)
+    recovered = Client()
+    assert collect_once(database, recovered, at=at + timedelta(minutes=5))
+    assert all(call[3:] == (None, None) for call in recovered.calls)
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1

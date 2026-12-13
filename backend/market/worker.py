@@ -4,15 +4,18 @@ import json
 import logging
 import os
 import signal
+import sys
 import time
 import uuid
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
-from urllib.error import URLError
+from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from sqlalchemy import select, text
+from sqlalchemy.exc import DataError, IntegrityError
 from .db import Session, now
-from .ingest import ingest, record_daily
+from .ingest import SnapshotValidationError, Validation, ingest, record_daily
 from .models import CollectionRun, Market, Observation
 from .probe import REGIONS, request
 from .security import aware
@@ -108,6 +111,33 @@ class BlizzardClient:
         return metadata,body
 
 
+def record_resource_usage(run, root=Path('/sys/fs/cgroup')):
+    if sys.platform != 'linux':
+        return
+    import resource
+    run.process_peak_rss_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+    def read_number(name):
+        try:
+            return int((root / name).read_text())
+        except (OSError, ValueError):
+            return None
+
+    limit = read_number('memory.max')
+    if limit is None:
+        return
+    run.cgroup_memory_limit_bytes = limit
+    run.cgroup_memory_current_bytes = read_number('memory.current')
+    run.cgroup_memory_peak_bytes = read_number('memory.peak')
+    try:
+        events = dict(line.split() for line in (root / 'memory.events').read_text().splitlines())
+        run.cgroup_memory_limit_events = int(events['max'])
+        run.cgroup_oom_events = int(events['oom'])
+        run.cgroup_oom_kill_events = int(events['oom_kill'])
+    except (OSError, ValueError, KeyError):
+        pass
+
+
 def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=None):
     at = at or now()
     client = client or BlizzardClient()
@@ -123,7 +153,7 @@ def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=No
         started = time.monotonic()
         run = CollectionRun(market_id=market.id, checked_at=at, status='failed')
         db.add(run)
-        metadata = None
+        validation = None
         try:
             from .capacity import status as capacity_status
             capacity = capacity_status(db, limit=max_database_bytes)
@@ -136,17 +166,25 @@ def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=No
                 from .feed_collection import collect_feeds
                 collect_feeds(db, market, feeds, client, at, run)
                 run.duration_seconds = int(time.monotonic() - started)
+                record_resource_usage(run)
+                log.info('market=%s status=%s http=%s', market.id, run.status, run.http_status)
                 return True
             if db.scalar(select(MarketFeed.market_id).where(MarketFeed.market_id==market.id).limit(1)) is not None:
                 raise UpstreamFailure('Unified feed configuration requires a compatible collector; collection paused')
-            metadata, body = client.fetch(market)
+            recovering = market.failures > 0
+            transport = SimpleNamespace(region=market.region, ruleset_id=market.ruleset_id,
+                house_id=market.house_id, source_kind=market.source_kind,
+                etag=None if recovering else market.etag,
+                last_modified=None if recovering else market.last_modified)
+            metadata, body = client.fetch(transport)
             run.http_status = metadata['status']
             run.payload_bytes = len(body)
             if metadata['status'] == 200:
-                # A savepoint rolls back partially normalized data while preserving the failure record.
+                # A savepoint rolls back partially imported data while preserving the failure record.
+                validation = Validation()
                 with db.begin_nested():
                     ingest(db, market.id, body, request_key=uuid.uuid4().hex, retrieved_at=at,
-                           modified=metadata['headers'].get('Last-Modified'))
+                           modified=metadata['headers'].get('Last-Modified'), validation=validation)
                 market.etag = metadata['headers'].get('ETag')
                 run.status = 'collected'
             elif metadata['status'] == 304:
@@ -154,7 +192,9 @@ def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=No
                     .order_by(Observation.retrieved_at.desc(), Observation.id.desc()).limit(1))
                 if not latest:
                     market.etag, market.last_modified = None, None
-                    raise UpstreamFailure('304 without prior snapshot')
+                    raise SnapshotValidationError('304 without prior snapshot')
+                if recovering:
+                    raise SnapshotValidationError('304 during unconditional snapshot recovery')
                 observation=Observation(market_id=market.id, snapshot_id=latest.snapshot_id,
                     request_key=uuid.uuid4().hex, retrieved_at=at, upstream_modified=latest.upstream_modified,
                     namespace=latest.namespace, payload_hash=latest.payload_hash, payload_bytes=0,
@@ -163,15 +203,21 @@ def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=No
                 db.flush()
                 record_daily(db,observation)
                 market.last_success = at
-                run.status = 'unchanged'
+                run.status = run.validation_status = 'unchanged'
             else:
                 raise UpstreamFailure('Upstream HTTP failure', metadata['status'], metadata['headers'].get('Retry-After'))
             market.failures, market.last_error = 0, None
             market.next_check = at + timedelta(seconds=max(300, market.interval_seconds))
-        except (UpstreamFailure, URLError, TimeoutError, ValueError, KeyError, UnicodeError) as exc:
+        except (UpstreamFailure, OSError, ValueError, KeyError, DataError, IntegrityError) as exc:
             # Never store/log exception strings from network transports: they may contain secrets.
             market.failures += 1
-            reason = exc.reason if isinstance(exc, UpstreamFailure) else 'Transport or payload validation failed'
+            if isinstance(exc, SnapshotValidationError):
+                reason = str(exc)
+            else:
+                reason = exc.reason if isinstance(exc, UpstreamFailure) else 'Transport or payload validation failed'
+            if validation is not None:
+                validation.reject()
+            run.validation_status = 'rejected' if validation is not None or isinstance(exc, SnapshotValidationError) else 'unavailable'
             run.error = market.last_error = reason
             if isinstance(exc, UpstreamFailure):
                 run.http_status = exc.status if exc.status else run.http_status
@@ -180,7 +226,10 @@ def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=No
                 retry = 0
             delay = max(300, min(300 * 2**min(market.failures - 1, 8), 86400), retry)
             market.next_check = at + timedelta(seconds=delay)
+        if validation is not None:
+            validation.record(run)
         run.duration_seconds = int(time.monotonic() - started)
+        record_resource_usage(run)
         log.info('market=%s status=%s http=%s', market.id, run.status, run.http_status)
     return True
 

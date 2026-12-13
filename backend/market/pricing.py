@@ -15,14 +15,26 @@ class HistoryUnavailable(ValueError):
 
 
 def summarize(listings):
-    priced = [row for row in listings if row.buyout is not None or row.unit_price is not None]
-    quantity = sum(row.quantity for row in priced)
-    total = sum((row.buyout if row.buyout is not None else row.unit_price * row.quantity) for row in priced)
-    unit_prices = [(Decimal(row.buyout) / row.quantity if row.buyout is not None else Decimal(row.unit_price)) for row in priced]
+    quantity = total = supply = listing_count = 0
+    lowest = None
+    for row in listings:
+        listing_count += 1
+        supply += row.quantity
+        if row.buyout is not None:
+            price = Decimal(row.buyout) / row.quantity
+            total += row.buyout
+        elif row.unit_price is not None:
+            price = Decimal(row.unit_price)
+            total += row.unit_price * row.quantity
+        else:
+            continue
+        quantity += row.quantity
+        if lowest is None or price < lowest:
+            lowest = price
     return {'recent_price': rounded(Decimal(total) / quantity) if quantity else None,
-            'lowest_buyout': rounded(min(unit_prices)) if unit_prices else None,
-            'supply': sum(row.quantity for row in listings), 'priced_supply': quantity,
-            'listing_count': len(listings)}
+            'lowest_buyout': rounded(lowest) if lowest is not None else None,
+            'supply': supply, 'priced_supply': quantity, 'listing_count': listing_count}
+
 
 
 def rounded(value):

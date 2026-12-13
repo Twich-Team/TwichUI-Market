@@ -130,7 +130,15 @@ class Listing(Base):
     source_kind: Mapped[str] = mapped_column(String(16), default='auctions', server_default='auctions')
 
 
-class CollectionRun(Base):
+class CollectionValidationColumns:
+    validation_status: Mapped[str | None] = mapped_column(String(16))
+    identical_duplicates: Mapped[int | None] = mapped_column(Integer)
+    conflicting_duplicates: Mapped[int | None] = mapped_column(Integer)
+    malformed_records: Mapped[int | None] = mapped_column(Integer)
+    rejected_records: Mapped[int | None] = mapped_column(Integer)
+
+
+class CollectionRun(CollectionValidationColumns, Base):
     __tablename__ = "collection_runs"
     id: Mapped[int] = mapped_column(primary_key=True)
     market_id: Mapped[int] = mapped_column(ForeignKey("markets.id"), index=True)
@@ -140,6 +148,13 @@ class CollectionRun(Base):
     duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
     payload_bytes: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(String(200))
+    process_peak_rss_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    cgroup_memory_current_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    cgroup_memory_peak_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    cgroup_memory_limit_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    cgroup_memory_limit_events: Mapped[int | None] = mapped_column(BigInteger)
+    cgroup_oom_events: Mapped[int | None] = mapped_column(BigInteger)
+    cgroup_oom_kill_events: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class SnapshotStatistic(Base):
@@ -441,7 +456,7 @@ class FeedCapture(Base):
     item_count: Mapped[int] = mapped_column(Integer)
 
 
-class FeedCheck(Base):
+class FeedCheck(CollectionValidationColumns, Base):
     __tablename__ = 'feed_checks'
     id: Mapped[int] = mapped_column(primary_key=True)
     market_id: Mapped[int] = mapped_column(ForeignKey('markets.id'), index=True)
@@ -449,6 +464,7 @@ class FeedCheck(Base):
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     status: Mapped[str] = mapped_column(String(24))
     http_status: Mapped[int | None] = mapped_column(Integer)
+    payload_bytes: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(String(200))
     upstream_modified: Mapped[str | None] = mapped_column(String(100))
     etag: Mapped[str | None] = mapped_column(String(200))
