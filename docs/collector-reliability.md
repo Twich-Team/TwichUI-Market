@@ -53,8 +53,8 @@ Retry-After values up to one day. The existing network read timeout remains
 45 seconds. Other configured auction houses use the same record policy and
 serialization. Only house 114 was enabled in the initial production review.
 
-The documented endpoint returns a current active-auction set. There is no
-historical replay route in the verified Market mapping. Preserve retained
+The verified Market mapping exposes the current active-auction set only.
+Preserve retained
 Market observations and use recoverable original captures only when their
 source and timestamps can be established.
 
@@ -85,6 +85,14 @@ array entries before deduplication. Live cgroup counters and headroom must
 be checked separately because other processes and cache contribute to
 cgroup usage. No memory allocation increase is required for the measured
 workload.
+
+A separate repeat put the collector process in a transient cgroup with the
+exact 402,653,184-byte production limit. The 300,000-record response again
+published 299,999 listings. Cgroup `memory.peak` was 248,369,152 bytes
+(236.86 MiB), with zero limit hits, OOM events, or OOM kills. The cycle took
+13.172 seconds. Streaming validation and deduplication took 4.628 seconds,
+content hashing 0.969 seconds, raw insertion 6.793 seconds, grouping 0.033
+seconds and statistic calculation plus insertion 0.675 seconds.
 
 Run the production-shaped tests in an isolated market_test database with
 the normal backend migrations and dependencies installed.
