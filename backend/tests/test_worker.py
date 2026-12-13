@@ -162,3 +162,49 @@ def test_metadata_rate_limit_cools_down_all_requests(monkeypatch):
     with pytest.raises(UpstreamFailure,match='cooldown'):
         client.authenticate()
     assert len(calls)==2
+
+
+def test_legacy_validation_retry_uses_unconditional_request(database, scheduled):
+    at = now() - timedelta(minutes=1)
+    with database.begin() as db:
+        market = db.get(Market, scheduled)
+        market.next_check = at - timedelta(hours=1)
+        market.interval_seconds = 300
+    initial = 'Thu, 12 Nov 2026 12:00:00 GMT'
+    assert collect_once(database, Client(headers={'ETag': '"a"', 'Last-Modified': initial}), at=at)
+    bad = b'{"auctions":[{"id":1,"item":{"id":12363},"quantity":5,"buyout":1000}, {"id":1,"item":{"id":12363},"quantity":5,"buyout":2000}]}'
+    assert collect_once(database, Client(200, bad, {'ETag': '"b"'}), at=at + timedelta(minutes=5))
+    with database() as db:
+        market = db.get(Market, scheduled)
+        assert (market.etag, market.last_modified, market.failures) == ('"a"', initial, 1)
+
+    class ConditionalCheck(Client):
+        def fetch(self, market):
+            assert market.etag is None and market.last_modified is None
+            return super().fetch(market)
+
+    assert collect_once(database, ConditionalCheck(304, b''), at=at + timedelta(minutes=10))
+    with database() as db:
+        market = db.get(Market, scheduled)
+        assert market.failures == 2
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
+
+
+def test_cgroup_memory_evidence_is_optional_and_tracks_counters(tmp_path):
+    from market.worker import record_resource_usage
+    import sys
+
+    if sys.platform != 'linux':
+        pytest.skip('Linux cgroup telemetry')
+    run = CollectionRun()
+    record_resource_usage(run, tmp_path)
+    assert run.process_peak_rss_bytes > 0
+    assert run.cgroup_memory_peak_bytes is None
+
+    for key, value in {'memory.max': '402653184', 'memory.current': '104857600',
+                       'memory.peak': '209715200', 'memory.events': 'max 4\noom 1\noom_kill 1\n'}.items():
+        (tmp_path / key).write_text(value)
+    record_resource_usage(run, tmp_path)
+    assert (run.cgroup_memory_limit_bytes, run.cgroup_memory_current_bytes, run.cgroup_memory_peak_bytes
+            ) == (402653184, 104857600, 209715200)
+    assert (run.cgroup_memory_limit_events, run.cgroup_oom_events, run.cgroup_oom_kill_events) == (4, 1, 1)

@@ -9,12 +9,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'deploy/backup'))
 from management import Manager, Refused, DEFAULT, GIB, RESERVE, identifier, validate_policy
+from operations import sample
+from recovery import require_restore_capacity, restore_capacity, restore_filesystem, target_environment
 from service import tick, Server, Handler
 
 
@@ -123,6 +126,55 @@ class Backups(unittest.TestCase):
             self.assertTrue(result['truncated'])
             self.assertEqual(len(result['attempts']),200)
             self.assertEqual(sum(day['succeeded']+day['failed'] for day in result['days']),1000)
+
+    def test_operations_report_separates_latest_backup_from_restore_and_excludes_secrets(self):
+        self.policy(enabled=True, interval_seconds=12*3600, max_bytes=10*GIB)
+        self.archive('managed-budget', '2026-12-13T02:00:00+00:00')
+        with self.manager.db() as db:
+            self.manager.receipt(db, 'scheduler', 'backup.published', {
+                'manifest': {'bytes': GIB, 'filename': 'private-archive.dump'},
+            })
+            self.manager.set(db, 'restore', {'status': 'failed', 'error': 'private path'})
+        with patch.dict(os.environ, {'BACKUP_RESTORE_TEST_ENABLED': 'false'}):
+            report = sample(self.manager)
+        self.assertEqual(report['latest_backup_status'], 'succeeded')
+        self.assertEqual(report['latest_restore_status'], 'failed')
+        self.assertEqual(report['interval_seconds'], 43200)
+        self.assertEqual(report['backup_required_bytes'], RESERVE + (3*GIB//2) + 64*1024**2)
+        self.assertEqual(report['backup_budget_available_bytes'], 10*GIB - (self.root/'market-managed-budget.dump').stat().st_size)
+        self.assertEqual(report['backup_budget_warning_bytes'], 4*report['backup_budget_required_bytes'])
+        self.assertIsNotNone(report['last_success'])
+        self.assertNotIn('private', json.dumps(report))
+
+    def test_restore_capacity_accounts_for_database_growth_and_reserve(self):
+        self.root.joinpath('volume-id').write_text('synthetic-test-volume\n')
+        env = {'RESTORE_FILESYSTEM_PATH': str(self.root), 'RESTORE_VOLUME_ID': 'synthetic-test-volume'}
+        with patch.dict(os.environ, env, clear=True), \
+                patch('recovery.output', return_value=str(5*GIB)), \
+                patch('recovery.os.statvfs', return_value=SimpleNamespace(f_blocks=32, f_bavail=13, f_frsize=GIB)):
+            capacity = restore_capacity()
+            self.assertEqual(capacity['restore_required_bytes'], 12*GIB)
+            self.assertEqual(capacity['restore_warning_bytes'], 29*GIB//2)
+            require_restore_capacity(capacity)
+            for report in (dict(capacity, restore_available_bytes=11*GIB),
+                           dict(capacity, restore_max_database_bytes=3*GIB)):
+                with self.assertRaisesRegex(Refused, 'safety reserve'):
+                    require_restore_capacity(report)
+        with patch.dict(os.environ, {**env, 'RESTORE_VOLUME_ID': 'unknown'}, clear=True):
+            with self.assertRaisesRegex(Refused, 'not mounted'):
+                restore_filesystem()
+
+    def test_restore_environment_drops_production_password_and_checks_target(self):
+        env = {'PGHOST': 'production-db', 'PGDATABASE': 'market_live',
+               'PGPASSWORD': 'production', 'PGPASSFILE': '/production/password',
+               'PGSSLMODE': 'require', 'RESTORE_PGHOST': 'restore-db'}
+        with patch.dict(os.environ, env, clear=True):
+            isolated = target_environment()
+            self.assertEqual(isolated['PGHOST'], 'restore-db')
+            self.assertTrue({'PGPASSWORD', 'PGPASSFILE', 'PGSSLMODE'}.isdisjoint(isolated))
+        with patch.dict(os.environ, {**env, 'RESTORE_PGHOST': 'production-db'}, clear=True):
+            with self.assertRaisesRegex(Refused, 'production PostgreSQL'):
+                target_environment()
 
     def test_dashboard_physical_inventory_counts_retained_migration_copies(self):
         from contextlib import nullcontext

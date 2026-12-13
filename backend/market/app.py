@@ -14,13 +14,17 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from .db import now, session
 from .models import CompanionDevice, Credential, Invitation, LoginAttempt, SecurityEvent, User
 from .security import DUMMY_HASH, admin, audit, aware, digest, hasher, identity, issue, verify
 
-app = FastAPI(title="TwichUI Market", version="0.1.0", docs_url=None, redoc_url=None)
+from . import operational_health
+
+app = FastAPI(title="TwichUI Market", version="0.1.0", docs_url=None, redoc_url=None,
+              lifespan=operational_health.lifespan)
+app.include_router(operational_health.router)
 from .sync_performance import SyncTimingMiddleware
 app.add_middleware(SyncTimingMiddleware)
 from .market_api import router as market_router
@@ -88,7 +92,7 @@ def reject_json_constant(value):
 
 @app.middleware("http")
 async def security_headers(request, call_next):
-    if settings.INGRESS_TOKEN and request.url.path!='/api/v1/health':
+    if settings.INGRESS_TOKEN and request.url.path not in ('/api/v1/health', '/api/v1/health/live', '/api/v1/health/ready'):
         if not secrets.compare_digest(request.headers.get('x-market-proxy-token',''),settings.INGRESS_TOKEN):
             return Response(status_code=403)
         try:client=str(ipaddress.ip_address(request.headers.get('x-market-client-ip','')))
@@ -158,9 +162,21 @@ def user_view(user):
     return {"id": user.id, "username": user.username, "role": user.role, "active": user.active}
 
 
+@app.get("/api/v1/health/live")
+def liveness():
+    return {"status": "ok", "contract_version": 1}
+
+
 @app.get("/api/v1/health")
+@app.get("/api/v1/health/ready")
 def health(db: Session = Depends(session)):
-    db.execute(text("SELECT 1"))
+    try:
+        if db.bind.dialect.name == "postgresql":
+            db.execute(text("SET LOCAL statement_timeout = '1s'"))
+        # An empty migrated database is ready. A reachable empty cluster is not.
+        db.execute(select(User.id).limit(1))
+    except SQLAlchemyError:
+        raise HTTPException(503, "Market database is unavailable") from None
     return {"status": "ok", "contract_version": 1}
 
 

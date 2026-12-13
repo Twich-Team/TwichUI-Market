@@ -6,8 +6,9 @@ mkdir -p artifacts/backup-nas
 nas_dc=(docker --context rootless compose -p twichui-market-nas-browser -f compose.nas-browser.yaml)
 docker --context rootless build --memory 1g --cpu-quota 50000 -f deploy/web.Dockerfile -t twichui-market-web:nas-candidate . > artifacts/backup-nas/web-build.log 2>&1
 "${nas_dc[@]}" down --volumes > artifacts/backup-nas/browser-reset.log 2>&1
+"${nas_dc[@]}" up -d --wait db >> artifacts/backup-nas/browser-reset.log 2>&1
+"${nas_dc[@]}" run --rm -T --no-deps api alembic upgrade head > artifacts/backup-nas/browser-migration.log 2>&1
 "${nas_dc[@]}" up -d --wait >> artifacts/backup-nas/browser-reset.log 2>&1
-"${nas_dc[@]}" exec -T api alembic upgrade head > artifacts/backup-nas/browser-migration.log 2>&1
 for nas_seed in seed seed-admin seed-quality seed-private-beta; do
   "${nas_dc[@]}" exec -T api python - < "web/e2e/$nas_seed.py" >> artifacts/backup-nas/browser-seed.log 2>&1
 done

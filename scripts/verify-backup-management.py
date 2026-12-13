@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 import uuid
 sys.path.insert(0,'/app')
 from management import Manager, Refused
@@ -53,7 +54,26 @@ try:
     assert sql("SELECT md5(string_agg(id::text||value,',' ORDER BY id)) FROM backup_fixture",restore_database)==fingerprint
     manifest=manager.read_json(newest['filename'][:-5]+'.json')
     assert manifest['restoration_verified_at'] is None, 'Integrity alone must never claim restore proof'
-    manifest.update(restoration_verified_at=datetime.now(timezone.utc).isoformat(),restored={'backup_fixture_rows':200},protected=True,required_by=['isolated-rehearsal'])
+    os.environ.update(BACKUP_RESTORE_TEST_ENABLED='true', RESTORE_FILESYSTEM_PATH='/backups')
+    job=manager.restore_queue('admin:1',newest['id'])
+    verified=manager.restore_test('admin:1',job['id'])
+    assert verified['status']=='succeeded',verified
+    assert verified['restored']['row_counts']['backup_fixture']==200
+    assert sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'market_test_restore_%'")=='0'
+    manifest=manager.read_json(newest['filename'][:-5]+'.json')
+    assert manifest['restoration_verified_at']
+    failed_job=manager.restore_queue('admin:1',newest['id'])
+    with patch.object(manager,'decode',side_effect=Refused('Simulated unreadable archive')):
+        failed=manager.restore_test('admin:1',failed_job['id'])
+    assert failed['status']=='failed' and failed['error']=='Simulated unreadable archive'
+    assert sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'market_test_restore_%'")=='0'
+    assert manager.read_json(newest['filename'][:-5]+'.json')==manifest
+    with manager.db() as db:
+        manager.set(db,'automatic_recovery',{'backup_id':newest['id'],'verified_at':manifest['restoration_verified_at']})
+    recheck=manager.restore_queue('admin:1',newest['id'])
+    assert manager.restore_test('admin:1',recheck['id'])['status']=='succeeded'
+    assert manager.read_json(newest['filename'][:-5]+'.json')==manifest
+    manifest.update(protected=True,required_by=['isolated-rehearsal'])
     manager.write_json(newest['filename'][:-5]+'.json',manifest)
     with manager.download('admin:1',newest['id']) as (row,stream):
         assert hashlib.sha256(stream.read()).hexdigest()==row['sha256']

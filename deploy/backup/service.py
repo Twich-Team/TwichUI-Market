@@ -270,6 +270,8 @@ def main():
             except Exception:
                 print('Backup scheduler paused; inspect management status', flush=True)
     threading.Thread(target=schedule, daemon=True).start()
+    from operations import monitor
+    threading.Thread(target=monitor, args=(manager, stopped), daemon=True).start()
     try:
         server.serve_forever()
     finally:

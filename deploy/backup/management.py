@@ -320,10 +320,12 @@ class Manager(StorageConfiguration):
                     keep.add(row['id'])
         candidates = [r for r in reversed(scheduled) if r['eligible'] and r['id'] not in keep]
         used = sum(r['bytes'] or 0 for r in rows)
-        return dict(candidates=[dict(id=r['id'], filename=r['filename'], bytes=r['bytes']) for r in candidates],
-                    reclaimable_bytes=sum(r['bytes'] for r in candidates),
+        automatic_rotation = os.environ.get('BACKUP_AUTOMATIC_ROTATION', 'true') == 'true'
+        return dict(candidates=[dict(id=r['id'], filename=r['filename'], bytes=r['bytes']) for r in candidates] if automatic_rotation else [],
+                    reclaimable_bytes=sum(r['bytes'] for r in candidates) if automatic_rotation else 0,
                     budget_exceeded=bool(policy['max_bytes'] and used > policy['max_bytes']),
-                    scope='Only scheduled v2 archives outside retained UTC day/week/month buckets. Manual, release, legacy and protected archives are excluded. Saving never deletes files; rotation follows a successful new scheduled backup.')
+                    scope=('Only scheduled v2 archives outside retained UTC day/week/month buckets. Manual, release, legacy and protected archives are excluded. Saving never deletes files; rotation follows a successful new scheduled backup.'
+                           if automatic_rotation else 'Automatic backup rotation is disabled. Scheduled recovery points require explicit removal.'))
 
     def overview(self, offset=0, limit=20, filters=None):
         filters = self.inventory_filters(filters or {})
@@ -677,7 +679,8 @@ class Manager(StorageConfiguration):
                     self.receipt(db, actor, 'backup.cleanup_pending', {'id': job['id']})
             db.commit()
         # Each deletion takes the global lock and re-evaluates the latest policy/protection.
-        if published and job['status'] == 'succeeded' and origin == 'scheduled':
+        if (published and job['status'] == 'succeeded' and origin == 'scheduled'
+                and os.environ.get('BACKUP_AUTOMATIC_ROTATION', 'true') == 'true'):
             overview = self.overview()
             results = []
             for candidate in overview['preview']['candidates']:

@@ -34,8 +34,9 @@ jobs:
           docker build -f backend/Dockerfile -t twichui-market-backend:nas-candidate .
           docker build -f deploy/web.Dockerfile -t twichui-market-web:nas-candidate .
           python3 -c "from pathlib import Path;p=Path('artifacts/backup-nas/browser-token');p.write_text('synthetic-browser-backup-service-token-not-for-production');p.chmod(0o644)"
+          docker compose -f compose.nas-browser.yaml up -d --wait db
+          docker compose -f compose.nas-browser.yaml run --rm -T --no-deps api alembic upgrade head
           docker compose -f compose.nas-browser.yaml up -d --wait
-          docker compose -f compose.nas-browser.yaml exec -T api alembic upgrade head
           docker compose -f compose.nas-browser.yaml exec -T api python - < web/e2e/seed.py
           docker compose -f compose.nas-browser.yaml exec -T api python - < web/e2e/seed-admin.py
           docker compose -f compose.nas-browser.yaml exec -T api python - < web/e2e/seed-quality.py

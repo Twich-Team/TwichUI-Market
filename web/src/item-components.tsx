@@ -162,8 +162,9 @@ function ProfileCredits({profile}:{profile:ItemProfile}) {
   return <div className="item-credits small">{unique.map((credit,index)=><div key={index}><a href={credit.url} target="_blank" rel="noopener noreferrer">{credit.text}</a>{credit.license && !credit.text.includes(credit.license) && <span> · {credit.license}</span>}{credit.notice && <span> · {credit.notice}</span>}</div>)}</div>;
 }
 export function ItemAttribution({ item }: { item: ItemIdentity }) {
-  const credits = item.metadata_attributions?.length ? item.metadata_attributions : [item.metadata_attribution || item.icon_attribution].filter(Boolean);
-  return <>{credits.map((source, index) => source && <a key={index} className="item-credit small" href={source.url} target="_blank" rel="noopener noreferrer">{source.text}</a>)}</>;
+  const credits = [...(item.metadata_attributions?.length ? item.metadata_attributions : [item.metadata_attribution]), item.icon_attribution];
+  const unique = new Map(credits.filter(source => source != null).map(source => [JSON.stringify([source.url, source.text]), source]));
+  return <>{[...unique].map(([key, source]) => <a key={key} className="item-credit small" href={source.url} target="_blank" rel="noopener noreferrer">{source.text}</a>)}</>;
 }
 export function ItemInfo({
   item,

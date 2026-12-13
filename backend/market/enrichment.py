@@ -36,7 +36,7 @@ def next_delay(factory=Session, *, at=None, worked=True):
 
 def tick(factory=Session,client=None, *, writ_catalogue_fetcher=None):
     from .metadata_recovery import tick as recover
-    from .item_media import resolve_media_once
+    from .item_media import resolve_media_once,reuse_current_artwork
     client=client or BlizzardClient()
     from .metadata_recovery import reserve_budget
     from .models import MetadataProvider
@@ -47,6 +47,7 @@ def tick(factory=Session,client=None, *, writ_catalogue_fetcher=None):
     with factory() as db:
         settings=db.get(MetadataProvider,'blizzard')
         prefer_media=bool(settings and settings.hour_used%2)
+    reused=reuse_current_artwork(factory)
     # Alternate first opportunity under the shared budget; a long name queue
     # must not consume every eligible request slot before artwork gets a turn.
     if prefer_media:
@@ -55,7 +56,7 @@ def tick(factory=Session,client=None, *, writ_catalogue_fetcher=None):
     else:
         recovery=recover(factory,provider_client=client,merchant_favor=True,writ_catalogue_fetcher=writ_catalogue_fetcher)
         media=resolve_media_once(factory,client,budget_guard=budget)
-    return {'recovery':recovery,'media':media}
+    return {'recovery':recovery,'media':media or bool(reused)}
 
 
 def main():

@@ -1,10 +1,12 @@
 """Explicitly synthetic browser fixtures; refuses a non-test database."""
 import json
+from base64 import b64decode
 from datetime import timedelta
+from hashlib import sha256
 from market.db import Session,engine,now
 from market.ingest import ingest
 from market.metadata import store_metadata
-from market.models import Market,User,StorageMeasurement,CollectionRun,CompanionAuthorization
+from market.models import Market,User,StorageMeasurement,CollectionRun,CompanionAuthorization,ItemMedia
 from market.security import hasher
 
 assert engine.url.database=='market_test','Refusing to seed a non-test database'
@@ -23,6 +25,9 @@ with Session.begin() as db:
         created_at=now()-timedelta(minutes=6),expires_at=now()-timedelta(minutes=1)))
     db.add_all([StorageMeasurement(sampled_at=now()-timedelta(days=1),database_bytes=10485760),StorageMeasurement(sampled_at=now(),database_bytes=11534336)])
     store_metadata(db,'eu',12363,b'{"id":12363,"name":"Synthetic Arcane Crystal","quality":{"type":"UNCOMMON"},"level":60,"required_level":55,"preview_item":{"item":{"id":12363},"stats":[{"display":{"display_string":"+10 Fixture Strength"}}]}}',synthetic=True)
+    icon=b64decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGO4Nd/ILLCUAYiBLAAmAgVPjctEMgAAAABJRU5ErkJggg==')
+    db.add(ItemMedia(region='eu',item_id=12363,status='available',data=icon,byte_count=len(icon),
+                     content_type='image/png',asset_hash=sha256(icon).hexdigest(),resolved_at=now()))
     store_metadata(db,'eu',20000,b'{"id":20000,"name":"Synthetic Enchanted Blade","quality":{"type":"RARE"},"level":40}',synthetic=True)
     db.add(User(username='owner',password_hash=hasher.hash('synthetic browser owner password'),role='admin'))
     db.add(User(username='member_fixture',password_hash=hasher.hash('synthetic browser member password'),role='member'))

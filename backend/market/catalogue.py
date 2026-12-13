@@ -3,11 +3,11 @@ import json
 from datetime import timedelta
 from typing import Literal
 from fastapi import APIRouter,Depends,HTTPException,Query
-from sqlalchemy import Integer,case,cast,func,literal,null,select,text,union_all
+from sqlalchemy import Integer,case,cast,column,func,literal,null,select,text,union_all,values
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from .db import now,session
-from .models import DailyObservation,ItemMedia,ItemMetadata,Listing,Observation,SnapshotStatistic,User
+from .models import DailyObservation,ItemMedia,ItemMetadata,Listing,MetadataSource,Observation,SnapshotStatistic,User
 from .market_api import MarketId,identity,latest_observation,market_view,metadata_name,require_market
 from .pricing import ALGORITHM
 
@@ -108,11 +108,26 @@ def catalogue(market_id: MarketId,q: str=Query('',max_length=64),sort: Sort='ite
         'supply':grouped.c.supply,'listing_count':grouped.c.listing_count}[sort]
     ordering=(sort_column.desc() if direction=='desc' else sort_column.asc()).nulls_last()
     rows=list(db.execute(select(grouped).order_by(ordering,grouped.c.item_id.asc()).offset(page*page_size).limit(page_size)).mappings())
-    metadata={record[0].item_id:record for record in db.execute(select(ItemMetadata,ItemMedia.asset_hash,ItemMedia.source).outerjoin(ItemMedia,(ItemMedia.region==ItemMetadata.region)&(ItemMedia.item_id==ItemMetadata.item_id)).where(ItemMetadata.region==market.region,ItemMetadata.item_id.in_([r['item_id'] for r in rows])))} if rows else {}
+    identities={}
+    if rows:
+        page_ids=values(column('item_id',Integer)).data([(row['item_id'],) for row in rows]).cte('page_ids')
+        identities={record.item_id:record for record in db.execute(
+            select(page_ids.c.item_id,ItemMetadata,ItemMedia.asset_hash,ItemMedia.source,MetadataSource.source_json)
+            .select_from(page_ids)
+            .outerjoin(ItemMetadata,(ItemMetadata.region==market.region)&(ItemMetadata.item_id==page_ids.c.item_id))
+            .outerjoin(ItemMedia,(ItemMedia.region==market.region)&(ItemMedia.item_id==page_ids.c.item_id)
+                       &ItemMedia.asset_hash.is_not(None)&ItemMedia.data.is_not(None))
+            .outerjoin(MetadataSource,(MetadataSource.region==ItemMedia.region)&(MetadataSource.item_id==ItemMedia.item_id)
+                       &(MetadataSource.provider==ItemMedia.source)&(MetadataSource.locale=='en_US')))}
     for row in rows:
-        envelope['items'].append({'item_id':row['item_id'],**metadata_name(metadata[row['item_id']][0] if row['item_id'] in metadata else None,row['item_id']),
-            'icon_attribution':json.loads(metadata[row['item_id']][0].fallback)['source']['attribution'] if row['item_id'] in metadata and metadata[row['item_id']][2]=='thewowdb' and metadata[row['item_id']][0].fallback else None,
-            'icon_url':f'/api/v1/items/{market.region}/{row["item_id"]}/icon?v={metadata[row["item_id"]][1]}' if row['item_id'] in metadata and metadata[row['item_id']][1] else None,
+        item_id=row['item_id']
+        _,item_meta,digest,media_provider,source_json=identities[item_id]
+        attribution=json.loads(source_json).get('attribution') if source_json else None
+        if not attribution and media_provider=='thewowdb' and item_meta and item_meta.fallback:
+            attribution=json.loads(item_meta.fallback)['source']['attribution']
+        envelope['items'].append({'item_id':item_id,**metadata_name(item_meta,item_id),
+            'icon_attribution':attribution,
+            'icon_url':f'/api/v1/items/{market.region}/{item_id}/icon?v={digest}' if digest else None,
             'variant_count':row['variant_count'],'sole_variant_key':row['sole_variant_key'],'priced_variant_count':row['priced_variants'],
             'supply':row['supply'],'listing_count':row['listing_count'],
             'price_ranges':{key:{'minimum':cash(row[prefix+'_min']),'maximum':cash(row[prefix+'_max'])} for key,prefix in

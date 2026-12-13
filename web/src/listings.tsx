@@ -6,6 +6,7 @@ import { SortingState } from "@tanstack/react-table";
 import { api } from "./api";
 import { DataTable } from "./data-table";
 import { Currency } from "./currency";
+import { ItemIcon, type ItemIdentity } from "./item-components";
 import {
   Auction,
   unitBuyout,
@@ -35,10 +36,12 @@ export function CurrentListings({
   market,
   item,
   variant,
+  identity,
 }: {
   market: number;
   item: number;
   variant: string;
+  identity: ItemIdentity;
 }) {
   const [advanced, setAdvanced] = useState(false);
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 25 });
@@ -75,7 +78,10 @@ export function CurrentListings({
       aria-busy={response.isFetching}
     >
       <div className="panel-heading">
-        <h2>Current listings</h2>
+        <h2 className="research-listings-heading">
+          {identity.icon_url && <ItemIcon item={identity}/>}
+          Current listings
+        </h2>
         {response.data && <span className="muted">{response.data.total.toLocaleString()} listings</span>}
       </div>
       {response.data && <div><ListingsFreshness value={response.data.observed_at}/><InfoTooltip label="current listings">Asking prices and stack sizes in this market snapshot. The time-remaining category is supplied by the auction house.</InfoTooltip></div>}
