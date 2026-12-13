@@ -31,7 +31,7 @@ Snapshot rows, summaries, the observation and the market freshness markers
 become visible together at transaction commit. The worker's global PostgreSQL
 advisory transaction lock also prevents replicas or simultaneously due auction
 houses from parsing and writing in parallel. Losing the process before commit
-releases the lock and rolls the transaction back; the next worker retries
+releases the lock and rolls the transaction back. The next worker retries
 under the persisted schedule.
 
 ## Schedule and freshness
@@ -41,8 +41,8 @@ roughly hourly, so a steady hour normally includes one new publication and
 around eleven unchanged checks. The audit's 632 unchanged checks for 60
 accepted ingestions are consistent with that relationship. A 304 updates
 check availability and can reference the previously accepted snapshot. Market
-freshness uses the upstream Last-Modified timestamp; when unified coverage
-is enabled, it uses the older of the two feed timestamps.
+freshness uses the upstream Last-Modified timestamp. Unified coverage uses
+the older of the two feed timestamps.
 
 A failed fetch or validation retains the accepted validators and upstream
 timestamp. The recovery attempt omits validators so an anomalous newer
@@ -54,9 +54,8 @@ Retry-After values up to one day. The existing network read timeout remains
 serialization. Only house 114 was enabled in the initial production review.
 
 The verified Market mapping exposes the current active-auction set only.
-Preserve retained
-Market observations and use recoverable original captures only when their
-source and timestamps can be established.
+Preserve retained Market observations and use recoverable original captures
+only when their source and timestamps can be established.
 
 [Blizzard publication timestamp documentation](https://us.forums.blizzard.com/en/blizzard/t/world-of-warcraft-api-update-visions-of-nzoth/3461) ·
 [Forever endpoint and observed cadence](https://wowdb.dev/forever-api)
@@ -72,11 +71,11 @@ RSS excludes the database process and cgroup file cache.
 
 | Incoming records | Result | Baseline peak RSS | Candidate peak RSS | Baseline wall / CPU | Candidate wall / CPU |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 197,342 including one identical duplicate | Old rejected; new published 197,341 unique rows | 272.05 MiB | 203.67 MiB | 0.726 / 0.723 s, rejected | 8.647 / 6.858 s |
+| 197,342 including one identical duplicate | Old rejected. New published 197,341 unique rows | 272.05 MiB | 203.67 MiB | 0.726 / 0.723 s, rejected | 8.647 / 6.858 s |
 | 200,000 unique (20,948,219 bytes) | Both published 200,000 | 327.59 MiB | 205.91 MiB | 6.826 / 4.940 s | 9.006 / 7.009 s |
 | 300,000 including one identical duplicate (31,473,221 bytes) | New published 299,999 unique rows | Above old admission cap | 255.47 MiB | — | 12.837 / 10.150 s |
 
-The 200,000-row candidate reduced peak process RSS by 37 percent; streaming
+The 200,000-row candidate reduced peak process RSS by 37 percent. Streaming
 and full-record duplicate checks cost about two seconds more CPU. The
 300,000-row stress case used 128.53 MiB less process RSS than the 384 MiB
 production cgroup memory limit. The 32 MiB request limit remains in place
@@ -93,6 +92,17 @@ published 299,999 listings. Cgroup `memory.peak` was 248,369,152 bytes
 13.172 seconds. Streaming validation and deduplication took 4.628 seconds,
 content hashing 0.969 seconds, raw insertion 6.793 seconds, grouping 0.033
 seconds and statistic calculation plus insertion 0.675 seconds.
+
+A dense single-feed variant of the stress fixture gave 299,999 unique
+auctions distinct item variants and recorded a 322.18 MiB cgroup peak in
+20.593 seconds. A unified-market stress run combined that fixture with
+300,000 distinct commodity item variants. It published 599,999 listings
+and matching statistic counts in 148.858 seconds. Cgroup peak was
+360,116,224 bytes (343.43 MiB) against the same 384 MiB ceiling, with zero
+limit hits, OOM events or OOM kills. Large unified captures are replayed
+sequentially and their overlap and coverage checks use bounded indexed
+database batches. Only house 114's single auction feed was enabled in
+production at the initial review.
 
 Run the production-shaped tests in an isolated market_test database with
 the normal backend migrations and dependencies installed.
