@@ -3,7 +3,11 @@ from datetime import timedelta
 from io import BytesIO
 import json
 import os
+from pathlib import Path
+import subprocess
+import sys
 
+import pytest
 from sqlalchemy import func, select
 
 from market.auction_payload import MAX_PAYLOAD
@@ -60,3 +64,24 @@ def test_production_sized_auction_ingestion_preserves_all_unique_records(databas
         assert db.scalar(select(func.sum(SnapshotStatistic.listing_count))) == count
         assert db.scalar(select(func.sum(SnapshotStatistic.supply))) == sum(1 + i % 12 for i in range(count))
         assert db.scalar(select(Observation.upstream_modified)) == 'Sat, 12 Dec 2026 22:30:00 GMT'
+
+
+
+def test_streaming_validation_peak_memory_in_fresh_process():
+    if sys.platform != 'linux':
+        pytest.skip('Linux process high-water measurement')
+    result = subprocess.run([sys.executable, __file__], check=True,
+                            capture_output=True, text=True, timeout=90)
+    peak_kib = int(result.stdout)
+    assert peak_kib < 250 * 1024, f'200,000-listing validation peaked at {peak_kib / 1024:.1f} MiB'
+
+
+if __name__ == '__main__':
+    from market.ingest import Validation, read_snapshot
+
+    receipt = Validation()
+    listings, _ = read_snapshot(auction_fixture(200_000, duplicates=True), 'auctions', receipt)
+    assert len(listings) == 200_000 and receipt.identical_duplicates == 1
+    # VmHWM measures this process since exec without inherited parent/test peaks.
+    status = Path('/proc/self/status').read_text().splitlines()
+    print(next(line.split()[1] for line in status if line.startswith('VmHWM:')))
