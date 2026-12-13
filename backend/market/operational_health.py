@@ -64,7 +64,15 @@ def validation(run):
     return {field: getattr(run, field, None) for field in VALIDATION_FIELDS}
 
 
-def auction_status(at, market, observation, recent, feeds):
+def recent_validation(db, model, at, *scope):
+    amount_fields = VALIDATION_FIELDS[1:]
+    values = db.execute(select(
+        func.count(model.validation_status), *(func.sum(getattr(model, field)) for field in amount_fields)
+    ).where(model.checked_at >= at - timedelta(days=1), *scope)).one()
+    return {"validation_checks": values[0], **dict(zip(amount_fields, values[1:]))}
+
+
+def auction_status(at, market, observation, recent, feeds, validation_24h=None):
     run = recent[0] if recent else None
     checked = timestamp(run.checked_at) if run else None
     published = timestamp(observation.upstream_modified, http=True) if observation else None
@@ -89,7 +97,7 @@ def auction_status(at, market, observation, recent, feeds):
         upstream_snapshot_at=published, freshness_seconds=published_age, last_checked_at=checked,
         consecutive_failures=failures, latest_run_status=run.status if run else None,
         latest_http_status=run.http_status if run else None,
-        latest_validation=validation(run), feeds=feeds,
+        latest_validation=validation(run), validation_24h=validation_24h, feeds=feeds,
         warning_after_seconds=stale_after, critical_after_seconds=critical_after,
     )
 
@@ -216,8 +224,13 @@ def database_checks(at):
                     ).order_by(FeedCheck.checked_at.desc(), FeedCheck.id.desc()).limit(1))
                     feeds.append(dict(kind=feed.source_kind, consecutive_failures=feed.failures,
                                       upstream_snapshot_at=timestamp(feed.last_modified, http=True),
-                                      last_checked_at=timestamp(feed.last_check), validation=validation(latest)))
-            houses.append(auction_status(at, market, observation, recent, feeds))
+                                      last_checked_at=timestamp(feed.last_check), validation=validation(latest),
+                                      validation_24h=recent_validation(
+                                          db, FeedCheck, at, FeedCheck.market_id == market.id,
+                                          FeedCheck.source_kind == feed.source_kind,
+                                      )))
+            houses.append(auction_status(at, market, observation, recent, feeds,
+                                         recent_validation(db, CollectionRun, at, CollectionRun.market_id == market.id)))
             runs.extend(recent)
             if observation:
                 artwork.append(coverage(db, market, observation.snapshot_id))
@@ -299,6 +312,21 @@ def backup_checks(at, backup, recovery):
                                  None if status == "healthy" else f"Review free space and required {target} capacity.",
                                  available_bytes=available, required_bytes=required, warning_bytes=warning,
                                  observed_at=capacity_at)
+    if backup.get("backup_budget_bytes") is not None:
+        measured = timestamp(backup.get("backup_budget_measured_at"))
+        available = backup.get("backup_budget_available_bytes")
+        required = backup.get("backup_budget_required_bytes")
+        warning = backup.get("backup_budget_warning_bytes")
+        age_seconds = age(at, measured)
+        budget_status = "unknown"
+        if (fresh and age_seconds is not None and age_seconds < 2 * 3600
+                and all(type(value) is int for value in (available, required, warning))):
+            budget_status = "critical" if available < required else "degraded" if available < warning else "healthy"
+        budget = check(budget_status, "Managed archive budget headroom.", observed_at=measured,
+                       available_bytes=available, required_bytes=required, warning_bytes=warning)
+        combined = overall([capacity["backup"], budget])
+        capacity["backup"].update(status=combined, managed_budget=budget,
+                                  action=None if combined == "healthy" else "Review TrueNAS space and the managed archive budget.")
     return {"backup": archive, "restore": restore, "backup_capacity": capacity["backup"],
             "restore_capacity": capacity["restore"]}
 

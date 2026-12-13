@@ -99,6 +99,10 @@ def test_restore_expiry_and_failure_clear_only_after_fresh_verification():
     backup["restore_available_bytes"] = 100
     checks = health.backup_checks(AT, backup, recovery)
     assert health.overall(checks.values()) == "healthy"
+    backup.update(backup_budget_bytes=500, backup_budget_measured_at=AT.isoformat(),
+                  backup_budget_available_bytes=15, backup_budget_required_bytes=20,
+                  backup_budget_warning_bytes=70)
+    assert health.backup_checks(AT, backup, recovery)["backup_capacity"]["status"] == "critical"
     assert health.backup_checks(AT, {}, {})["backup"]["status"] == "unknown"
 
 
