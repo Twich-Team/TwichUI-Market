@@ -112,7 +112,7 @@ def coverage(db, market, snapshot_id):
     cached_count = sum(row[2] for row in records)
     counts = {status or "unattempted": count for count, _, _, status in records}
     missing = counts.get("missing", 0)
-    unresolved = sum(counts.get(key, 0) for key in ("unattempted", "error", "pending", "budget", "temporary", "unavailable"))
+    unresolved = sum(counts.get(key, 0) for key in ("unattempted", "error", "pending", "budget", "source_missing", "unavailable"))
     eligible = max(total - missing, 0)
     return dict(market_id=market.id, house_id=market.house_id, items=total, names=named_count,
                 cached_icons=cached_count, known_missing_icons=missing, backlog=unresolved,
