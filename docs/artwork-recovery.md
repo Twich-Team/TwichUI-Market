@@ -7,7 +7,9 @@ discover a reference. Only the metadata request carries provider credentials.
 Image downloads use the enrichment proxy with the Market user agent and exact
 HTTPS icon paths. Each redirect is checked before use and must stay within
 the same artwork provider. Blizzard's legacy regional CDN origins redirect
-to the canonical render host. The worker accepts at most three redirects.
+to the canonical render host. ForeverDB also redirects matching icon paths
+on its API origin to its artwork origin. The worker accepts at most three
+redirects.
 
 The VM 934 proxy initially rejected the artwork hosts at CONNECT, before
 establishing TLS. The correction is in

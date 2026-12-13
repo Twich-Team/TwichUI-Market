@@ -39,7 +39,7 @@ def artwork_origin(value):
             return 'blizzard'
     if url.hostname in BLIZZARD_RENDER_HOSTS and re.fullmatch(r'/icons/56/'+icon_file,url.path):
         return 'blizzard'
-    if url.hostname=='foreverdb.net' and re.fullmatch(r'/icons/[0-9]+\.webp',url.path):
+    if url.hostname in ('foreverdb.net','api.foreverdb.net') and re.fullmatch(r'/icons/[0-9]+\.webp',url.path):
         return 'foreverdb'
     if url.hostname=='thewowdb.com' and re.fullmatch(r'/assets/icons/'+icon_file,url.path):
         return 'thewowdb'

@@ -98,6 +98,19 @@ def test_artwork_cdn_redirects_use_only_credential_free_known_icon_destinations(
         assert (result.outcome,result.http_status)==('image_returned',200)
 
 
+def test_foreverdb_artwork_alias_redirect_does_not_forward_credentials(database,monkeypatch):
+    from market.metadata_recovery import ensure_providers
+
+    with database.begin() as db:
+        ensure_providers(db)
+        db.get(MetadataProvider,'foreverdb').enabled=True
+    alias='https://api.foreverdb.net/icons/134269.webp'
+    canonical='https://foreverdb.net/icons/134269.webp'
+    calls=image_transport(monkeypatch,ArtworkResponse(301,location=canonical),ArtworkResponse(body=PNG))
+    assert fetch_icon(alias,foreverdb=True,factory=database)==(PNG,'image/png')
+    assert calls==[alias,canonical]
+
+
 @pytest.mark.parametrize('location,outcome',[
     ('https://example.org/icons/56/example.png','blocked_redirect'),
     ('https://render.worldofwarcraft.com/us/icons/56/example.png','redirect_limit'),
