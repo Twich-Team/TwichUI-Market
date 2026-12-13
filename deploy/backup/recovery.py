@@ -60,18 +60,22 @@ def target_environment():
     from management import Refused
     result=dict(os.environ)
     target=os.environ.get('RESTORE_PGHOST')
+    port = os.environ.get('RESTORE_PGPORT', '5432')
     if not target:
         if os.environ.get('PGDATABASE')!='market_test':
             raise Refused('A separate isolated restore server must be configured')
         target=os.environ.get('PGHOST')
+        port=os.environ.get('RESTORE_PGPORT', os.environ.get('PGPORT', '5432'))
     if target==os.environ.get('PGHOST') and os.environ.get('PGDATABASE')!='market_test':
         raise Refused('Restore verification cannot use the production PostgreSQL server')
-    result.update(PGHOST=target,PGPORT=os.environ.get('RESTORE_PGPORT','5432'),
+    result.update(PGHOST=target,PGPORT=port,
         PGUSER=os.environ.get('RESTORE_PGUSER','market'),PGDATABASE='market_test',PGCONNECT_TIMEOUT='5')
     if os.environ.get('PGDATABASE') != 'market_test':
         result.pop('PGPASSWORD', None)
         result.pop('PGPASSFILE', None)
         result.pop('PGSSLMODE', None)
+    if not target:
+        result.pop('PGHOST')
     if os.environ.get('RESTORE_PGPASSWORD_FILE'):
         result['PGPASSWORD']=Path(os.environ['RESTORE_PGPASSWORD_FILE']).read_text().strip()
     elif os.environ.get('RESTORE_PGPASSWORD'):result['PGPASSWORD']=os.environ['RESTORE_PGPASSWORD']
