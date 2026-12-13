@@ -68,6 +68,11 @@ try:
     assert failed['status']=='failed' and failed['error']=='Simulated unreadable archive'
     assert sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'market_test_restore_%'")=='0'
     assert manager.read_json(newest['filename'][:-5]+'.json')==manifest
+    with manager.db() as db:
+        manager.set(db,'automatic_recovery',{'backup_id':newest['id'],'verified_at':manifest['restoration_verified_at']})
+    recheck=manager.restore_queue('admin:1',newest['id'])
+    assert manager.restore_test('admin:1',recheck['id'])['status']=='succeeded'
+    assert manager.read_json(newest['filename'][:-5]+'.json')==manifest
     manifest.update(protected=True,required_by=['isolated-rehearsal'])
     manager.write_json(newest['filename'][:-5]+'.json',manifest)
     with manager.download('admin:1',newest['id']) as (row,stream):
