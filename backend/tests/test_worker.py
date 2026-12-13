@@ -208,3 +208,63 @@ def test_cgroup_memory_evidence_is_optional_and_tracks_counters(tmp_path):
     assert (run.cgroup_memory_limit_bytes, run.cgroup_memory_current_bytes, run.cgroup_memory_peak_bytes
             ) == (402653184, 104857600, 209715200)
     assert (run.cgroup_memory_limit_events, run.cgroup_oom_events, run.cgroup_oom_kill_events) == (4, 1, 1)
+
+
+def test_conflicting_snapshot_cannot_back_off_past_next_publication(database, scheduled):
+    at = now() - timedelta(hours=1)
+    initial = 'Thu, 12 Nov 2026 12:00:00 GMT'
+    with database.begin() as db:
+        market = db.get(Market, scheduled)
+        market.next_check = at
+        market.interval_seconds = 300
+    assert collect_once(database, Client(headers={'ETag': '"old"', 'Last-Modified': initial}), at=at)
+    with database.begin() as db:
+        db.get(Market, scheduled).failures = 9
+
+    auction = json.loads(BODY)['auctions'][0]
+    conflict = json.dumps({'auctions': [auction, {**auction, 'buyout': 2000}]}).encode()
+    failed_at = at + timedelta(minutes=5)
+    assert collect_once(database, Client(200, conflict, {'ETag': '"rejected"'}), at=failed_at)
+    due = failed_at + timedelta(minutes=30)
+    with database() as db:
+        market = db.get(Market, scheduled)
+        assert aware(market.next_check) == due
+        assert (market.failures, market.etag, market.last_modified) == (10, '"old"', initial)
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
+        run = db.scalar(select(CollectionRun).order_by(CollectionRun.id.desc()).limit(1))
+        assert (run.validation_status, run.conflicting_duplicates) == ('rejected', 1)
+
+    class NextPublication(Client):
+        def fetch(self, market):
+            assert market.etag is None and market.last_modified is None
+            return super().fetch(market)
+
+    next_modified = 'Thu, 12 Nov 2026 13:00:00 GMT'
+    recovered = NextPublication(headers={'ETag': '"new"', 'Last-Modified': next_modified})
+    assert not collect_once(database, recovered, at=due - timedelta(seconds=1))
+    assert collect_once(database, recovered, at=due)
+    with database() as db:
+        market = db.get(Market, scheduled)
+        assert (market.failures, market.etag, market.last_modified) == (0, '"new"', next_modified)
+        assert aware(market.next_check) == due + timedelta(minutes=5)
+
+
+@pytest.mark.parametrize(('failure', 'expected_delay'), [('transport', 76800), ('capacity', 76800), ('rate_limit', 86400)])
+def test_validation_retry_cap_does_not_change_transport_or_capacity_backoff(
+        database, scheduled, monkeypatch, failure, expected_delay):
+    at = now()
+    with database.begin() as db:
+        db.get(Market, scheduled).failures = 9
+
+    if failure == 'capacity':
+        monkeypatch.setattr('market.ingest.MAX_LISTINGS', 0)
+        client = Client()
+    elif failure == 'rate_limit':
+        client = Client(429, b'', {'Retry-After': '86400'})
+    else:
+        client = Client(503, b'')
+    assert collect_once(database, client, at=at)
+    with database() as db:
+        market = db.get(Market, scheduled)
+        assert aware(market.next_check) == at + timedelta(seconds=expected_delay)
+        assert market.failures == 10

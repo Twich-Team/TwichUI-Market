@@ -15,12 +15,15 @@ from urllib.parse import urlencode
 from sqlalchemy import select, text
 from sqlalchemy.exc import DataError, IntegrityError
 from .db import Session, now
-from .ingest import SnapshotValidationError, Validation, ingest, record_daily
+from .ingest import ListingCapacityExceeded, SnapshotValidationError, Validation, ingest, record_daily
 from .models import CollectionRun, Market, Observation
 from .probe import REGIONS, request
 from .security import aware
 
 log = logging.getLogger('market.worker')
+# The Forever auction publisher refreshes approximately hourly. A rejected
+# body should not make us skip the next publication window.
+VALIDATION_RETRY_CAP_SECONDS = 30 * 60
 
 
 class UpstreamFailure(Exception):
@@ -37,6 +40,14 @@ def retry_seconds(value, at):
     except (TypeError, ValueError, OverflowError):
         return 0
     return max(0, min(seconds, 86400))
+
+
+def collection_retry_delay(error, failures, at, *, http_status):
+    content_rejected = (http_status == 200 and isinstance(error, SnapshotValidationError)
+                        and not isinstance(error, ListingCapacityExceeded))
+    ceiling = VALIDATION_RETRY_CAP_SECONDS if content_rejected else 86400
+    retry_after = retry_seconds(error.retry_after, at) if isinstance(error, UpstreamFailure) else 0
+    return max(300, min(300 * 2**min(failures - 1, 8), ceiling), retry_after)
 
 
 class BlizzardClient:
@@ -219,12 +230,9 @@ def collect_once(factory=Session, client=None, *, at=None, max_database_bytes=No
                 validation.reject()
             run.validation_status = 'rejected' if validation is not None or isinstance(exc, SnapshotValidationError) else 'unavailable'
             run.error = market.last_error = reason
-            if isinstance(exc, UpstreamFailure):
-                run.http_status = exc.status if exc.status else run.http_status
-                retry = retry_seconds(exc.retry_after, at)
-            else:
-                retry = 0
-            delay = max(300, min(300 * 2**min(market.failures - 1, 8), 86400), retry)
+            if isinstance(exc, UpstreamFailure) and exc.status:
+                run.http_status = exc.status
+            delay = collection_retry_delay(exc, market.failures, at, http_status=run.http_status)
             market.next_check = at + timedelta(seconds=delay)
         if validation is not None:
             validation.record(run)

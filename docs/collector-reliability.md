@@ -48,9 +48,12 @@ A failed fetch or validation retains the accepted validators and upstream
 timestamp. The recovery attempt omits validators so an anomalous newer
 response cannot be hidden by a conditional cache hit. A 304 during this
 unconditional recovery is a failure and leaves the last accepted observation
-in place. Exponential backoff starts at five minutes and respects valid
-Retry-After values up to one day. The existing network read timeout remains
-45 seconds. Other configured auction houses use the same record policy and
+in place. Exponential backoff starts at five minutes. A rejected HTTP 200
+snapshot body retries within 30 minutes, so a conflict cannot schedule
+past the next expected hourly publication. Transport, HTTP rate limits and
+capacity failures keep their existing backoff, including Retry-After values
+up to one day. The existing network read timeout remains 45 seconds.
+Other configured auction houses use the same record policy and
 serialization. Only house 114 was enabled in the initial production review.
 
 The verified Market mapping exposes the current active-auction set only.
