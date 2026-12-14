@@ -10,7 +10,32 @@ permissions:
   contents: read
   actions: read
 jobs:
+  scope:
+    name: Classify companion PR scope
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      docs-only: ${{ steps.scope.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the exact merge preview for documentation-only changes
+        id: scope
+        run: python3 scripts/verify-ci-checkout.py --companion-scope
+        env:
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
   windows:
+    needs: scope
+    # Pushes and integration PRs skip scope selection and always build.
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
     runs-on: windows-latest
     outputs:
       acceptance-artifact-id: ${{ steps.acceptance_artifact.outputs.artifact-id }}
