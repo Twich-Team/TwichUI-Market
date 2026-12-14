@@ -34,6 +34,17 @@ The test overlay uses an isolated tmpfs database; tests refuse non-test PostgreS
 
 Windows release and CI verification instructions are in [desktop.md](desktop.md). The localhost development deployment is verified; externally accessible production deployment is not configured.
 
+## Draft smoke review
+
+For an open Market draft, record the pull request number and full head commit
+before requesting an isolated smoke run. The runner builds the API and website
+and checks authentication, migrations and HTTP readiness against a disposable
+database. Compare the test receipt's pull request and revision with the draft
+before using it in review. A new push requires evidence for its new head.
+
+The draft smoke receipt is review evidence. Production still requires the
+reviewed main revision and the separate staged deployment check.
+
 ## Collector
 
 The collector is opt-in: `docker --context rootless compose -f compose.yaml -f compose.tls.yaml --profile collector up -d worker`. It does not run for disabled or unverified markets. Do not mark markets verified until S1 live evidence establishes their mapping and payload semantics. Set BLIZZARD_CLIENT_ID/BLIZZARD_CLIENT_SECRET in ignored .env; they are passed only to the worker. OAuth tokens remain in worker memory. Never print Compose's rendered configuration because it contains credentials.
