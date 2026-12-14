@@ -172,6 +172,8 @@ jobs:
 
   workshop-consumer:
     needs: windows
+    # A skipped classifier on push must not suppress a successful installer's consumer.
+    if: ${{ !cancelled() && needs.windows.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
