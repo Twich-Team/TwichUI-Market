@@ -13,8 +13,13 @@ from market.models import User
 from market.security import hasher
 
 
+@pytest.fixture(scope="session")
+def owner_password_hash():
+    return hasher.hash("correct horse battery")
+
+
 @pytest.fixture
-def database():
+def database(owner_password_hash):
     url = os.environ["DATABASE_URL"]
     if url != "sqlite://" and not url.endswith('/market_test'):
         pytest.fail('Refusing destructive tests: database must be named market_test')
@@ -24,7 +29,7 @@ def database():
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory.begin() as db:
-        db.add(User(username="owner", password_hash=hasher.hash("correct horse battery"), role="admin"))
+        db.add(User(username="owner", password_hash=owner_password_hash, role="admin"))
     def override():
         with factory() as db:
             yield db
