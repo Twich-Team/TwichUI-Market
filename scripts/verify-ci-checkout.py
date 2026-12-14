@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -61,5 +62,41 @@ def verify(environment=None):
         'notice':'PR preview validation is integration evidence only. Release/deployment require separate exact-commit CI and owner authorization.'}
 
 
+def documentation_only(source):
+    base = source['pr_base_commit']
+    if source['source_kind'] != 'pull_request_preview' or base != source['event_base_commit']:
+        return False
+
+    # Inspect the actual merge preview. Unpaired delete/add records prevent a
+    # rename from moving a build input into the allowlisted directory.
+    records = subprocess.check_output(
+        ['git', '-C', str(ROOT), 'diff', '--raw', '-z', '--no-renames',
+         base, source['tested_commit'], '--'],
+    ).split(b'\0')[:-1]
+    if not records or len(records) % 2:
+        return False
+
+    for header, path in zip(records[::2], records[1::2]):
+        old_mode, new_mode, _, _, status = header.split()
+        if (new_mode, old_mode, status) not in (
+            (b'100644', b':000000', b'A'),
+            (b'100644', b':100644', b'M'),
+        ):
+            return False
+        if not re.fullmatch(rb'docs/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md', path):
+            return False
+        # This handoff is shipped alongside the private DEV build.
+        if path == b'docs/private-prepared-native-acceptance.md':
+            return False
+    return True
+
+
 if __name__=='__main__':
-    print(json.dumps(verify(),indent=2))
+    source = verify()
+    if sys.argv[1:] == ['--companion-scope']:
+        docs_only = documentation_only(source)
+        print(f"Companion validation scope: {'documentation only' if docs_only else 'full'}")
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            print(f'docs-only={str(docs_only).lower()}', file=output)
+    else:
+        print(json.dumps(source,indent=2))
