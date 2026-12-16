@@ -11,13 +11,13 @@ from market.models import Market, MarketFeed, Observation, SecurityEvent, User
 from test_market_configuration import verified_player_mapping
 
 
-def legacy(factory, *, mapped=True):
+def legacy(factory, *, mapped=True, market_id=2):
     with factory.begin() as db:
         if mapped: verified_player_mapping(db, 114, 'Horde')
-        db.add(Market(id=2,region='us',ruleset_id=2,house_id=114,source_kind='auctions',
+        db.add(Market(id=market_id,region='us',ruleset_id=2,house_id=114,source_kind='auctions',
             label='Existing market fixture',enabled=True,verified=True,interval_seconds=300,next_check=now()))
         db.flush()
-        ingest(db,2,b'{"auctions":[{"id":1,"item":{"id":25},"quantity":2,"buyout":999}]}',
+        ingest(db,market_id,b'{"auctions":[{"id":1,"item":{"id":25},"quantity":2,"buyout":999}]}',
             request_key='original-observation',synthetic=True)
 
 
@@ -92,3 +92,19 @@ def test_activation_guard_never_substitutes_identity_or_discards_history(databas
         assert db.scalar(select(func.count()).select_from(MarketFeed))==0
         assert db.scalar(select(func.count()).select_from(Observation))==1
     if case!='source': assert not source.calls
+
+@pytest.mark.parametrize("market_id", [1, 7])
+def test_activation_uses_verified_identity_independent_of_database_id(database, market_id):
+    legacy(database, market_id=market_id)
+    source = Source()
+    result = configure(1, apply=True, factory=database, client=source, pause=lambda _: None)
+    assert result["market_id"] == market_id
+    assert result["status"] == "activated"
+    with database() as db:
+        market = db.get(Market, market_id)
+        assert market.unified_coverage and market.interval_seconds == 300
+        assert db.scalar(select(func.count()).select_from(Market)) == 1
+        assert set(db.scalars(select(MarketFeed.market_id))) == {market_id}
+        assert db.scalar(select(func.count()).select_from(Observation)) == 1
+    assert configure(1, apply=True, factory=database, client=source, pause=lambda _: None)["status"] == "already_configured"
+    assert len(source.calls) == 4
