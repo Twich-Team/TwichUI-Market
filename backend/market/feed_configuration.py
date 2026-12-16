@@ -1,4 +1,4 @@
-"""Operator-only extension of verified market 2; never trusts supplied live success.
+"""Operator-only extension of the verified US Normal Horde market; never trusts supplied live success.
 
 Dry-run performs four bounded authenticated requests. --apply registers those
 fresh proofs after all release gates; it creates no extra market or observation.
@@ -28,7 +28,7 @@ def configure(actor_id, *, apply=False, factory=Session, client=None, pause=time
         actor = db.get(User, actor_id)
         if actor is None or not actor.active or actor.role != 'admin':
             raise ValueError('Active administrator required')
-        market = db.scalar(select(Market).where(Market.id == 2).with_for_update())
+        market = db.scalar(select(Market).where(*(getattr(Market, key) == value for key, value in EXPECTED.items())).with_for_update())
         if market is None or any(getattr(market, key) != value for key, value in EXPECTED.items()):
             raise ValueError('Only the existing US ruleset-2 house-114 auction market can be extended')
         if not market.enabled or not market.verified or market.interval_seconds != 300:
@@ -36,14 +36,14 @@ def configure(actor_id, *, apply=False, factory=Session, client=None, pause=time
         mapping = mapping_for(db, market)
         if mapping is None or mapping.ruleset != 'Normal' or mapping.faction != 'Horde' or mapping.transport_ruleset_id != 2:
             raise ValueError('Verified Normal/Horde player mapping required')
-        if db.scalar(select(Market.id).where(Market.enabled.is_(True), Market.id != 2).limit(1)):
+        if db.scalar(select(Market.id).where(Market.enabled.is_(True), Market.id != market.id).limit(1)):
             raise ValueError('Another market is collecting; refusing campaign expansion')
-        feeds = list(db.scalars(select(MarketFeed).where(MarketFeed.market_id == 2).order_by(MarketFeed.source_kind)))
+        feeds = list(db.scalars(select(MarketFeed).where(MarketFeed.market_id == market.id).order_by(MarketFeed.source_kind)))
         if market.unified_coverage:
             if [f.source_kind for f in feeds if f.enabled] != list(KINDS):
                 raise ValueError('Incomplete existing feed configuration; inspect before changing')
             for feed in feeds: verified_identity(market, feed)
-            return {'market_id':2, 'status':'already_configured', 'provider_requests':0}
+            return {'market_id':market.id, 'status':'already_configured', 'provider_requests':0}
         if feeds:
             raise ValueError('Unactivated feed configuration exists; inspect before changing')
         # Existing verifier checks the ruleset index, house index, identity,
@@ -72,13 +72,13 @@ def configure(actor_id, *, apply=False, factory=Session, client=None, pause=time
                 'evidence_sha256':hashlib.sha256(canonical(report).encode()).hexdigest(),
                 'registry_evidence_sha256':mapping.evidence_hash}
             proofs.append(proof)
-            if apply: db.add(MarketFeed(market_id=2, source_kind=kind, enabled=True, verification=canonical(proof)))
+            if apply: db.add(MarketFeed(market_id=market.id, source_kind=kind, enabled=True, verification=canonical(proof)))
         if apply:
             market.unified_coverage = True
             # Keep the already established next check and 300-second cadence.
-            audit(db, actor.id, 'market.feeds.activated', 'market=2 house=114 interval=300 '+
+            audit(db, actor.id, 'market.feeds.activated', f'market={market.id} house=114 interval=300 '+
                 ' '.join(p['identity']['source_kind']+'='+p['evidence_sha256'] for p in proofs))
-        return {'market_id':2, 'status':'activated' if apply else 'verified_dry_run', 'provider_requests':4,
+        return {'market_id':market.id, 'status':'activated' if apply else 'verified_dry_run', 'provider_requests':4,
                 'mapping_unchanged':True, 'interval_seconds':300, 'proofs':proofs}
 
 
