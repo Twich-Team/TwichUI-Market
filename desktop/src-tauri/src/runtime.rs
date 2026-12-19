@@ -1343,6 +1343,21 @@ impl Runtime {
         self.data.quitting.load(Ordering::Acquire)
     }
     /// Called only after the updater has verified package bytes and signed version.
+    /// Asks the next start to clear this PC's saved connection, cache and settings, then quiesces
+    /// exactly as for an update restart. The reset itself runs at startup, before the cache
+    /// database is opened, because Windows cannot delete files that are still open.
+    pub fn request_reset(&self) -> Result<()> {
+        twichui_market_core::reset::request(&self.data.path).map_err(friendly)?;
+        if let Err(error) = self.prepare_update() {
+            twichui_market_core::reset::cancel(&self.data.path);
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Shows a problem found while starting, such as a reset that could not be completed.
+    pub fn report_startup_error(&self, message: String) {
+        self.data.set_error(message);
+    }
     pub fn prepare_update(&self) -> Result<()> {
         if self.data.quitting.swap(true, Ordering::AcqRel) {
             return Err("The companion is already closing.".into());

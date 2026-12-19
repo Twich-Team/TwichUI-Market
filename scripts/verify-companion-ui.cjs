@@ -5,7 +5,7 @@ const assert=require('node:assert/strict');
 const root='/work/desktop/ui';
 (async()=>{
   const server=http.createServer((request,response)=>{
-    const file={'/':'index.html','/style.css':'style.css','/app.js':'app.js'}[request.url];
+    const file={'/':'index.html','/style.css':'style.css','/recovery.js':'recovery.js','/app.js':'app.js'}[request.url];
     if(!file){response.writeHead(404).end();return;}
     response.setHeader('Content-Type',file.endsWith('.css')?'text/css':file.endsWith('.js')?'text/javascript':'text/html');
     response.end(fs.readFileSync(`${root}/${file}`));

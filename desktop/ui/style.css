@@ -9,3 +9,5 @@
 .workshop-card h2{font-size:1.15rem;margin:0 0 .35rem}.workshop-details{margin:1rem 0;display:grid;gap:.75rem}.workshop-details>div{display:grid;grid-template-columns:9rem minmax(0,1fr);gap:.5rem}.workshop-details dt{color:var(--muted,#b4a28d);font-size:.85rem}.workshop-details dd{margin:0;overflow-wrap:anywhere}.workshop-card .notice{margin-top:.5rem}.workshop-card .notice .hint{overflow-wrap:anywhere}@media(max-width:420px){.workshop-details>div{grid-template-columns:1fr;gap:.15rem}}
 
 .workshop-details [tabindex="-1"]:focus-visible{outline:2px solid var(--bronze);outline-offset:3px;border-radius:2px}
+.danger{background:#5a2a24;border-color:#8a4038;color:#ffe6e1}.danger:hover:not(:disabled){background:#6e332c;color:#fff}
+.recovery{position:sticky;top:0;z-index:20}.recovery .actions{display:flex;flex-wrap:wrap;gap:8px}
