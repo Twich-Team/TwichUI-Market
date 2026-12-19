@@ -87,6 +87,8 @@ function render(next) {
   if(view.error||view.sync.error&&!(preparing&&view.sync.error===preparationMessage)) {const error=view.error||view.sync.error;message(error.startsWith('Workshop delivery:')?(serverMissing?ds.error:'Workshop needs attention. Your previous market data is safe. See developer diagnostics for details.'):error,true);nativeErrorShown=true;}
   else if(nativeErrorShown) {message('');nativeErrorShown=false;}
   else if(view.quitting) message('Closing safely…');
+  $('start-fresh-hint').hidden=!(view.error||view.sync.error||phase==='sign_in_required'||!view.settings_valid);
+  window.__companionReady?.();
 }
 function workshopFailure(error){
   try{const value=JSON.parse(String(error?.message||error));if(value&&typeof value.message==='string'&&typeof value.code==='string'&&typeof value.stage==='string')return value;}catch{}
@@ -145,7 +147,7 @@ function openSettings() {
   $('reset-settings').hidden=view.settings_valid;
   $('settings-back').focus();
 }
-function closeSettings() {editing=false;$('settings-panel').hidden=true;$('dashboard').hidden=false;$('settings-open').focus();}
+function closeSettings() {resetUi(false);editing=false;$('settings-panel').hidden=true;$('dashboard').hidden=false;$('settings-open').focus();}
 $('settings-open').onclick=openSettings;$('market-change').onclick=openSettings;
 $('settings-back').onclick=closeSettings;$('settings-cancel').onclick=closeSettings;
 $('sign-in').onclick=()=>action('sign_in',{deviceName:$('device-name').value.trim()||'Windows PC'});
@@ -171,12 +173,23 @@ $('settings-form').onsubmit=async event=>{
 $('reset-settings').onclick=async()=>{const settings={schema_version:1,server:'https://market.twich.gg/',launch_at_login:false,start_in_tray:false,minimize_to_tray:false,close_to_tray:true,
   automatic_sync:true,interval_minutes:30,sync_on_startup:true,error_notifications:true,selected_market:null,onboarding_completed:false};
   await action('save_settings',{settings,resetInvalid:true},'Defaults restored. Your previous settings file was kept.');openSettings();};
+// Start fresh: the native side clears saved data at the next start and restarts right away.
+function resetUi(open){$('reset-confirm').hidden=!open;$('reset-open').hidden=open;}
+$('reset-open').onclick=()=>resetUi(true);
+$('reset-cancel').onclick=()=>resetUi(false);
+$('reset-run').onclick=async()=>{
+  if(!invoke)return;
+  $('reset-run').disabled=true;message('Clearing saved data and restarting…');
+  try{await invoke('reset_local_data');}
+  catch(error){$('reset-run').disabled=false;message(String(error?.message||error),true);}
+};
+$('start-fresh-link').onclick=()=>{openSettings();resetUi(true);$('reset-confirm').scrollIntoView?.({block:'center'});};
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&editing)closeSettings();});
 (async()=>{
   if(!invoke){$('preview-notice').hidden=false;$('welcome').hidden=false;return;}
   if(listen){await listen('companion-state',event=>render(event.payload));await listen('open-settings',openSettings);await listen('companion-error',event=>message(event.payload,true));}
   render(await invoke('app_state'));
-})().catch(error=>message(String(error),true));
+})().catch(error=>{message(String(error),true);window.__companionFailed?.('The companion could not draw its window.');});
 
 let updateView=null;
 function renderUpdate(value){

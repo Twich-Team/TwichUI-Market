@@ -6,7 +6,12 @@ mod updates;
 use runtime::{Runtime, View};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
-use twichui_market_core::settings::Settings;
+use twichui_market_core::{
+    authorization::CredentialStore,
+    reset,
+    settings::Settings,
+    vault::{self, NativeCredentialStore},
+};
 fn runtime(app: &AppHandle) -> Arc<Runtime> {
     app.state::<Arc<Runtime>>().inner().clone()
 }
@@ -37,6 +42,36 @@ async fn restart_companion(app: AppHandle) -> Result<(), String> {
     })
     .await
     .map_err(|_| "Restart was interrupted".to_string())?
+}
+/// "Start fresh": clears this PC's saved connection, offline cache and settings (never the
+/// exports folder) the next time the companion starts, then restarts it right away.
+#[tauri::command]
+async fn reset_local_data(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        runtime(&app).request_reset()?;
+        app.restart()
+    })
+    .await
+    .map_err(|_| "Reset was interrupted".to_string())?
+}
+/// Performs a requested reset (from the app, or `--reset-local-data` on the command line) before
+/// anything opens the cache database. Returns a message to show when it could not finish.
+fn apply_requested_reset(path: &std::path::Path) -> Option<String> {
+    if std::env::args().any(|argument| argument == "--reset-local-data") {
+        if let Err(error) = reset::request(path) {
+            return Some(format!("Start fresh could not begin: {error}."));
+        }
+    }
+    let remove_credential = |server: &str| -> twichui_market_core::Result<()> {
+        NativeCredentialStore.remove(server)?;
+        vault::remove(server)
+    };
+    match reset::apply_pending(path, &remove_credential) {
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "Start fresh could not finish: {error}. Your saved data was kept. Close other copies of the companion and try again."
+        )),
+    }
 }
 #[tauri::command]
 fn app_state(app: AppHandle) -> Result<View, String> {
@@ -189,8 +224,12 @@ fn main() {
         )
         .setup(|app| {
             let path = app.path().app_data_dir()?;
+            let startup_error = apply_requested_reset(&path);
             let runtime =
                 Runtime::create(app.handle().clone(), path).map_err(std::io::Error::other)?;
+            if let Some(message) = startup_error {
+                runtime.report_startup_error(message);
+            }
             app.manage(runtime.clone());
             app.manage(Arc::new(updates::Updates::default()));
             shell::create_tray(app.handle())?;
@@ -243,6 +282,7 @@ fn main() {
             cancel_sync,
             refresh_connection,
             disconnect,
+            reset_local_data,
             export_market,
             export_workshop,
             archive_workshop,

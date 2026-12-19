@@ -137,6 +137,22 @@ def validate_evidence(manifest,directory):
 
 
 
+def trusted_key_hashes():
+    """The configured updater key's hash plus explicitly listed hashes of retired keys.
+
+    A retired key only lets versions published under it stay readable (pointer, audit and rollback
+    continuity across a key transition). Installers are still verified by the independent native
+    verifier against the single configured current key, so nothing new is ever accepted under a
+    retired key.
+    """
+    hashes={hashlib.sha256(updater_key().encode()).hexdigest()}
+    for value in re.split(r'[\s,]+',os.environ.get('COMPANION_PREVIOUS_UPDATER_KEY_SHA256S','').strip()):
+        if not value:continue
+        if not re.fullmatch(r'[a-f0-9]{64}',value):raise ValueError('Invalid retired updater key hash')
+        hashes.add(value)
+    return hashes
+
+
 def load(version,store=None):
     if not isinstance(version,str) or not re.fullmatch(VERSION,version):raise ValueError('Invalid private beta version')
     directory=(Path(store).resolve(strict=True) if store is not None else root())/version
@@ -157,8 +173,7 @@ def load(version,store=None):
         run=manifest.ci[name]
         if run.source_commit!=manifest.source_commit or run.path!=path:raise ValueError('Canonical exact-source CI is required')
     if manifest.ci['windows'].id!=manifest.workflow_run_id:raise ValueError('Windows beta build provenance differs')
-    key=updater_key()
-    if hashlib.sha256(key.encode()).hexdigest()!=manifest.updater_public_key_sha256:raise ValueError('Private updater trust key differs')
+    if manifest.updater_public_key_sha256 not in trusted_key_hashes():raise ValueError('Private updater trust key differs')
     import base64
     base64.b64decode(manifest.updater_signature,validate=True)
     validate_evidence(manifest,directory)
@@ -192,7 +207,12 @@ def current(user:User=Depends(reader)):
 def update_metadata(installed:str,user:User=Depends(reader)):
     try:current=version_order(installed)
     except ValueError:raise HTTPException(404,'Verified update not available')
-    try:manifest=latest()
+    try:
+        manifest=latest()
+        # After an updater key transition, installs older than the first version of the new key cannot
+        # verify its signature. Do not offer an update they would download and then reject.
+        floor=os.environ.get('COMPANION_UPDATER_KEY_FLOOR_VERSION','').strip()
+        if floor and current<version_order(floor):return Response(status_code=204,headers={'Cache-Control':'no-store'})
     except (OSError,ValueError,KeyError,TypeError):return Response(status_code=204,headers={'Cache-Control':'no-store'})
     if current>=version_order(manifest.version):return Response(status_code=204,headers={'Cache-Control':'no-store'})
     return {'version':manifest.version,'pub_date':manifest.published_at,'notes':manifest.notes,

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "version": "2.0.0-beta.12",
+  "payload_source_commit": "e5576c9d66e50914d4bcbbf27aad962a8c9f372f",
+  "windows_run_id": 45219466787,
+  "backend_run_id": 45219466268,
+  "website_run_id": 45219466506,
+  "installer_artifact_id": 14840208468,
+  "installer_sha256": "08200ab7f7600ebd7a005d049122d712de0b76036babaddc1307538830692096",
+  "installer_bytes": 4972080,
+  "executable_sha256": "2c5696be4bd53e9a6898a743273193686dec4f72fbae2033ddac8df4beb3c4e2",
+  "updater_public_key_sha256": "5794736c840c7c09a49396e60cd569ff6b5f24f872eb0318ed95d55c16616ecf",
+  "updater_signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTSTBwUk5ybTY3SlRZNmRvUHlCR0tEeDVYWHRDUUpEWDVLNlIyMGFGN1ZVcXlTYVdLSjQwTnJ3UUJUVG5jZDdsWXJSb2hMei9VZjUxOE1sWU5rMzQwV2toVm10Q2s3T0F3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NDUzOTcwCWZpbGU6VHdpY2hVSS1NYXJrZXQtQ29tcGFuaW9uLTIuMC4wLWJldGEuMTItd2luZG93cy14NjQuZXhlCXZlcnNpb246Mi4wLjAtYmV0YS4xMgptZ0NJcTgrTlNvNVRIbDBNcDhMd1NjNFEzajJocnVtRDEwV1dZd2VkcVJGWjdPK3BJY0Q4aGFxbXUwQmUySkVPZW1mbFpaeDZxWmZqTEpNY3lNTzNCdz09Cg=="
+}

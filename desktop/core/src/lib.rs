@@ -8,6 +8,7 @@ pub mod delivery;
 pub mod pricing;
 pub mod profile;
 pub mod protocol;
+pub mod reset;
 pub mod scheduler;
 pub mod settings;
 pub mod synchronizer;
