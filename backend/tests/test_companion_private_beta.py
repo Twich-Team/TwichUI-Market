@@ -11,9 +11,9 @@ from market.models import Credential,User
 from market.security import digest,hasher
 
 
-def fixture_beta(tmp_path,monkeypatch,version='2.0.0-beta.1',source='b'*40):
+def fixture_beta(tmp_path,monkeypatch,version='2.0.0-beta.1',source='b'*40,key='synthetic-only-updater-public-key'):
     root=tmp_path/('incoming-'+version);directory=root/version;directory.mkdir(parents=True)
-    key='synthetic-only-updater-public-key';monkeypatch.setenv('COMPANION_UPDATER_PUBLIC_KEY',key)
+    monkeypatch.setenv('COMPANION_UPDATER_PUBLIC_KEY',key)
     # Policy fixtures mock only the independent verifier. Actual cryptographic
     # verification is exercised by the Rust verifier and isolated store rehearsal.
     monkeypatch.setattr(release_publisher,'verify_installer',lambda *args:None)
@@ -248,3 +248,23 @@ def test_owned_native_update_scope_is_narrow_and_revocable(owner,tmp_path,monkey
     assert owner.delete('/api/v1/companion/devices/'+str(device['id'])).status_code==204
     assert owner.get(endpoint,headers=headers).status_code==401
     assert owner.get(asset,headers=headers).status_code==401
+
+
+def test_key_transition_publishes_new_key_only_with_explicit_retired_hash_and_never_accepts_unlisted_keys(tmp_path,monkeypatch):
+    _,first,manifest,_=fixture_beta(tmp_path,monkeypatch,key='synthetic-previous-updater-key');store=tmp_path/'published'
+    assert publisher.publish(store,first,'synthetic-owner')['changed']
+    previous_hash=hashlib.sha256(b'synthetic-previous-updater-key').hexdigest()
+    _,second,_,_=fixture_beta(tmp_path,monkeypatch,'2.0.0-beta.2','d'*40,key='synthetic-new-updater-key')
+    monkeypatch.delenv('COMPANION_PREVIOUS_UPDATER_KEY_SHA256S',raising=False)
+    with pytest.raises(ValueError,match='trust key differs'):publisher.publish(store,second,'synthetic-owner')
+    assert json.loads((store/'current.json').read_text())['version']==manifest['version'],'a refused publish must not move the pointer'
+    monkeypatch.setenv('COMPANION_PREVIOUS_UPDATER_KEY_SHA256S','not-a-hash')
+    with pytest.raises(ValueError,match='Invalid retired'):publisher.publish(store,second,'synthetic-owner')
+    monkeypatch.setenv('COMPANION_PREVIOUS_UPDATER_KEY_SHA256S','f'*64)
+    with pytest.raises(ValueError,match='trust key differs'):publisher.publish(store,second,'synthetic-owner')
+    monkeypatch.setenv('COMPANION_PREVIOUS_UPDATER_KEY_SHA256S',previous_hash)
+    assert publisher.publish(store,second,'synthetic-owner')['previous_version']==manifest['version']
+    assert publisher.pointer(store)=='2.0.0-beta.2'
+    # The retired list never admits a *new* version signed under a retired key as the configured key.
+    monkeypatch.setenv('COMPANION_UPDATER_PUBLIC_KEY','synthetic-unrelated-key')
+    with pytest.raises(ValueError,match='trust key differs'):beta.load('2.0.0-beta.2',store)
