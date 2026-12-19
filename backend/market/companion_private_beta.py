@@ -207,7 +207,12 @@ def current(user:User=Depends(reader)):
 def update_metadata(installed:str,user:User=Depends(reader)):
     try:current=version_order(installed)
     except ValueError:raise HTTPException(404,'Verified update not available')
-    try:manifest=latest()
+    try:
+        manifest=latest()
+        # After an updater key transition, installs older than the first version of the new key cannot
+        # verify its signature. Do not offer an update they would download and then reject.
+        floor=os.environ.get('COMPANION_UPDATER_KEY_FLOOR_VERSION','').strip()
+        if floor and current<version_order(floor):return Response(status_code=204,headers={'Cache-Control':'no-store'})
     except (OSError,ValueError,KeyError,TypeError):return Response(status_code=204,headers={'Cache-Control':'no-store'})
     if current>=version_order(manifest.version):return Response(status_code=204,headers={'Cache-Control':'no-store'})
     return {'version':manifest.version,'pub_date':manifest.published_at,'notes':manifest.notes,

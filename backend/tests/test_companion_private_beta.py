@@ -268,3 +268,13 @@ def test_key_transition_publishes_new_key_only_with_explicit_retired_hash_and_ne
     # The retired list never admits a *new* version signed under a retired key as the configured key.
     monkeypatch.setenv('COMPANION_UPDATER_PUBLIC_KEY','synthetic-unrelated-key')
     with pytest.raises(ValueError,match='trust key differs'):beta.load('2.0.0-beta.2',store)
+
+
+@pytest.mark.parametrize('installed,floor,status',[('2.0.0-beta.12','2.0.0-beta.13',204),('2.0.0-beta.1','2.0.0-beta.2',204),('0.1.0','0.0.1',200),('0.1.0','',200),('0.1.0','2.0.0-beta.1',204),
+    ('2.0.0-beta.1','',204),('0.1.0','2.0.0-beta.0',204),('0.1.0','not-a-version',204)])
+def test_key_floor_withholds_updates_from_installs_that_cannot_verify_the_new_key(owner,tmp_path,monkeypatch,installed,floor,status):
+    fixture_beta(tmp_path,monkeypatch)
+    monkeypatch.setenv('COMPANION_UPDATER_KEY_FLOOR_VERSION',floor)
+    token=owner.post('/api/v1/devices',json={'name':'Synthetic update client'}).json()['token'];owner.cookies.clear()
+    response=owner.get('/api/v1/companion/private-beta/update/windows-x86_64/'+installed,headers={'Authorization':'Bearer '+token})
+    assert response.status_code==status
