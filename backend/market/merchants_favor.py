@@ -2,6 +2,7 @@
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 from .foreverdb import envelope, integer
 from .item_attributes import QUALITIES
@@ -26,9 +27,21 @@ def records(value, limit):
     return value
 
 
+def item_link(url, item_id):
+    """Accept ForeverDB's item page for this exact ID, with or without its readable name suffix.
+
+    ForeverDB now links `/item/2447-peacebloom`. The numeric ID is the identity and must still match
+    the record exactly; the optional suffix is only a bounded slug and carries no meaning.
+    """
+    safe_link(url, 'foreverdb.net')
+    if not re.fullmatch(rf'/item/{item_id}(?:-[a-z0-9]+)*', urlsplit(url).path):
+        raise ValueError('Untrusted source link')
+    return url
+
+
 def item_record(row):
     item_id = integer(row.get('itemId'), minimum=1)
-    safe_link(row.get('url'), 'foreverdb.net', f'/item/{item_id}')
+    item_link(row.get('url'), item_id)
     quality = plain(row['quality']).upper() if row.get('quality') is not None else None
     if quality is not None and quality not in QUALITIES:
         raise ValueError('Invalid Merchant’s Favor item quality')

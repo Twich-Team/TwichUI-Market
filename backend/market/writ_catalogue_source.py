@@ -12,11 +12,21 @@ ATT_PATH = ".contrib/.db/forever/expansion features/craftsman's writs.lua"
 ATT_API = 'https://api.github.com/repos/ATTWoWAddon/AllTheThings/contents/' + quote(ATT_PATH)
 FACTION_URL = 'https://foreverchanges.pro/quests/crafting'
 
-_PROFESSION = r'^\t{5}prof\(([A-Z_]+), \{\n'
-_QUEST = re.compile(
-    r"^\t{6}q\((\d+), \{[ \t]*-- (Craftsman's Writ: .+?) \[(Journeyman|Expert|Artisan)\]\n"
-    r'(.*?)^\t{6}\}\),', re.M | re.S,
+# The export is Lua, so structure is read from indentation. Depths are never hard-coded: upstream
+# has re-nested these tables before. Each block must close at the exact depth it opened, and a quest
+# must sit one level inside its profession, so a nested look-alike can never be mistaken for one.
+_PROFESSION = re.compile(r'^(\t+)prof\(([A-Z_]+), \{\n', re.M)
+_ENVELOPE = re.compile(
+    r"^(\t+)i\(\d+, \{[ \t]*-- Sealed (Journeyman|Expert|Artisan)'s Writ\n(.*?)^\1\}\),",
+    re.M | re.S,
 )
+
+
+def quests(indent):
+    return re.compile(
+        rf"^{indent}\tq\((\d+), \{{[ \t]*-- (Craftsman's Writ: .+?) \[(Journeyman|Expert|Artisan)\]\n"
+        rf'(.*?)^{indent}\t\}}\),', re.M | re.S,
+    )
 _COST = re.compile(r'\{\s*"i"\s*,\s*(\d+)\s*,\s*(\d+)\s*\}')
 _FACTIONS = {'alliance': {'id': 2586, 'name': 'Azeroth Commerce Authority'},
              'horde': {'id': 2587, 'name': 'Durotar Supply and Logistics'}}
@@ -50,12 +60,15 @@ def parse_writ_export(body, sides, previous=None):
     if len(source) != package.get('size') or blob != package.get('sha'):
         raise ValueError('Incomplete writ export')
     data = source.decode()
-    groups = re.split(_PROFESSION, data, flags=re.M)
+    professions = list(_PROFESSION.finditer(data))
     tiers = {}
     rows = {}
     prior = {row['item_id']: row for row in (previous or {}).get('writs', [])}
-    for profession, group in zip(groups[1::2], groups[2::2], strict=True):
-        for match in _QUEST.finditer(group):
+    for position, header in enumerate(professions):
+        indent, profession = header.groups()
+        end = professions[position + 1].start() if position + 1 < len(professions) else len(data)
+        group = data[header.end():end]
+        for match in quests(indent).finditer(group):
             quest, title, tier, fields = match.groups()
             item = re.search(r'^\s*qs\s*=\s*(\d+),', fields, re.M)
             cost = re.search(r'^\s*cost\s*=\s*\{(.*)\},[ \t]*-- ([^\n]+)', fields, re.M)
@@ -94,12 +107,9 @@ def parse_writ_export(body, sides, previous=None):
                 'incomplete_reason': None if any(r.get('craft_allowed') is True for r in recipes) else 'recipe_unverified',
             }
     envelope_items = {}
-    envelopes = re.findall(
-        r"^\t{4}i\(\d+, \{[ \t]*-- Sealed (Journeyman|Expert|Artisan)'s Writ\n(.*?)^\t{4}\}\),",
-        data, re.M | re.S,
-    )
-    for tier, fields in envelopes:
-        for item in re.findall(r'^\t{5}i\((\d+)\),', fields, re.M):
+    envelopes = _ENVELOPE.findall(data)
+    for indent, tier, fields in envelopes:
+        for item in re.findall(rf'^{indent}\ti\((\d+)\),', fields, re.M):
             item_id = int(item)
             if item_id in envelope_items:
                 raise ValueError('Writ appears in duplicate envelopes')

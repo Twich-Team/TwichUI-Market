@@ -228,3 +228,41 @@ def test_refresh_retries_under_shared_backoff_with_finite_request_budget(databas
         assert not tick(database, at=due + timedelta(seconds=1), automatic=False, fetcher=limited)
         due = waiting + timedelta(seconds=1)
     assert len(attempts) == 3
+
+
+def with_item_urls(value, rewrite):
+    for crate in value['data']['crates']:
+        crate['url'] = rewrite(crate['itemId'], crate['url'])
+        for choice in crate['bundles']:
+            choice['url'] = rewrite(choice['itemId'], choice['url'])
+    for sealed in value['data']['sealedCrates']:
+        sealed['url'] = rewrite(sealed['itemId'], sealed['url'])
+    return value
+
+
+def test_item_links_with_the_readable_name_suffix_foreverdb_now_sends_are_accepted():
+    plain = parse_catalogue(FIXTURE.read_bytes())[0]
+    value = with_item_urls(json.loads(FIXTURE.read_bytes()),
+                           lambda item_id, url: f'{url}-waylaid-crate-2')
+    assert parse_catalogue(json.dumps(value).encode())[0] == plain
+
+
+@pytest.mark.parametrize('link', [
+    'https://foreverdb.net/item/1-peacebloom',          # another item's page
+    'https://foreverdb.net/item/{id}0-peacebloom',      # ID that merely starts with this one
+    'https://foreverdb.net/item/{id}-Peacebloom',       # only a bounded lowercase slug
+    'https://foreverdb.net/item/{id}-',
+    'https://foreverdb.net/item/{id}--double',
+    'https://foreverdb.net/item/{id}-peacebloom/extra',
+    'https://foreverdb.net/item/{id}-peacebloom?x=1',
+    'https://foreverdb.net/item/{id}-peacebloom#frag',
+    'http://foreverdb.net/item/{id}-peacebloom',
+    'https://evil.example/item/{id}-peacebloom',
+    'https://foreverdb.net.evil.example/item/{id}-peacebloom',
+])
+def test_item_links_must_still_name_this_exact_item_on_foreverdb(link):
+    value = json.loads(FIXTURE.read_bytes())
+    crate = value['data']['crates'][0]
+    crate['bundles'][0]['url'] = link.replace('{id}', str(crate['bundles'][0]['itemId']))
+    with pytest.raises(ValueError):
+        parse_catalogue(json.dumps(value).encode())

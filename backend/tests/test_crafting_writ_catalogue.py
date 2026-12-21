@@ -14,27 +14,38 @@ from market.writ_catalogue_source import ATT_API, ATT_PATH, FACTION_URL, fetch_w
 from test_foreverdb import setup_provider
 
 
-def export_fixture():
+def export_fixture(shift=0, nested_objective=False):
     rows = (
         (2001, 111, 'Journeyman', 'First Delivery', 301, 1, ''),
         (2999, 112, 'Expert', 'Bulk Delivery', 302, 200, 'Horde'),
         (2074, 113, 'Artisan', 'Last Delivery', 303, 1, 'Alliance'),
     )
-    quests = ['\t' * 5 + 'prof(ALCHEMY, {']
+    quests = ['\t' * (5 + shift) + 'prof(ALCHEMY, {']
     envelopes = []
     index = []
     for item, quest, tier, name, delivery, quantity, side in rows:
+        cost = '\t' * (7 + shift) + f'cost = {{ {{ "i", {delivery}, {quantity} }} }}, -- {name}'
+        if nested_objective:
+            # Upstream now keeps the delivery inside a nested objective group, whose closing
+            # line looks like a quest's closing line at a different depth.
+            cost = '\n'.join([
+                '\t' * (7 + shift) + 'groups = {',
+                '\t' * (8 + shift) + 'objective(2, { -- 0/1 delivery',
+                '\t' * (9 + shift) + f'cost = {{ {{ "i", {delivery}, {quantity} }} }}, -- {name}',
+                '\t' * (8 + shift) + '}),',
+                '\t' * (7 + shift) + '},',
+            ])
         quests += [
-            '\t' * 6 + f"q({quest}, {{ -- Craftsman's Writ: {name} [{tier}]",
-            '\t' * 7 + f'qs = {item},',
-            '\t' * 7 + f'cost = {{ {{ "i", {delivery}, {quantity} }} }}, -- {name}',
-            '\t' * 7 + 'isDaily = true,',
-            '\t' * 6 + '}),',
+            '\t' * (6 + shift) + f"q({quest}, {{ -- Craftsman's Writ: {name} [{tier}]",
+            '\t' * (7 + shift) + f'qs = {item},',
+            cost,
+            '\t' * (7 + shift) + 'isDaily = true,',
+            '\t' * (6 + shift) + '}),',
         ]
         envelopes += [
-            '\t' * 4 + f"i(41, {{ -- Sealed {tier}'s Writ",
-            '\t' * 5 + f'i({item}), -- validated item',
-            '\t' * 4 + '}),',
+            '\t' * (4 + shift) + f"i(41, {{ -- Sealed {tier}'s Writ",
+            '\t' * (5 + shift) + f'i({item}), -- validated item',
+            '\t' * (4 + shift) + '}),',
         ]
         image = f'<img alt="{side}">' if side else ''
         index.append(f'<a href="/quest/{quest}/craftsmans-writ-test">{name}</a><em class="new">New</em></span>'
@@ -48,8 +59,8 @@ def export_fixture():
     return package, '\n'.join(index).encode()
 
 
-def catalogue_fetcher(previous=None):
-    package, index = export_fixture()
+def catalogue_fetcher(previous=None, **layout):
+    package, index = export_fixture(**layout)
 
     def transport(url, **_):
         assert url in (ATT_API, FACTION_URL)
@@ -67,6 +78,35 @@ def test_imports_exact_relationships_without_id_arithmetic():
     assert writs[2074]['allowed_sides'] == ['alliance']
     assert writs[2001]['allowed_sides'] == []
     assert all('Daily quest' in writ['restrictions'] and writ['provider_reward'] is None for writ in writs.values())
+
+
+@pytest.mark.parametrize('layout', [
+    {'shift': 1},
+    {'shift': 3},
+    {'nested_objective': True},
+    {'shift': 1, 'nested_objective': True},
+])
+def test_import_survives_upstream_renesting_and_nested_objectives(layout):
+    """Upstream wrapped the writs in another table once; indentation depth is not a contract."""
+    catalogue = validate_catalogue(catalogue_fetcher(**layout))
+    assert [(writ['item_id'], writ['quest_id'], writ['tier']) for writ in catalogue['writs']] == [
+        (2001, 111, 'journeyman'), (2074, 113, 'artisan'), (2999, 112, 'expert'),
+    ]
+    assert {writ['item_id']: writ['objectives'][0]['quantity'] for writ in catalogue['writs']}[2999] == 200
+
+
+def test_a_block_that_does_not_close_at_its_own_depth_is_not_a_writ():
+    package, index = export_fixture()
+    from base64 import b64decode
+    text = b64decode(package['content']).decode().replace('\t' * 6 + '}),', '\t' * 5 + '}),', 1).encode()
+    package = {**package, 'size': len(text), 'content': b64encode(text).decode(),
+               'sha': sha1(f'blob {len(text)}\0'.encode() + text, usedforsecurity=False).hexdigest()}
+
+    def transport(url, **_):
+        return {'status': 200}, json.dumps(package).encode() if url == ATT_API else index
+
+    with pytest.raises(ValueError):
+        fetch_writ_export(fetcher=transport)
 
 
 def test_rejects_partial_export_and_incorrect_faction_index():
