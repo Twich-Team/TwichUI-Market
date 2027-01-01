@@ -33,6 +33,7 @@ pub enum Phase {
     Cancelling,
     Paused,
     Offline,
+    ServerSlow,
     ServerUnavailable,
     SignInRequired,
     RecoverableError,
@@ -82,6 +83,7 @@ pub enum Outcome {
     Success(Receipt),
     Preparing { retry_after_ms: i64 },
     Offline,
+    ServerSlow,
     ServerUnavailable { retry_after_ms: Option<i64> },
     SignInRequired,
     RecoverableError,
@@ -319,7 +321,7 @@ impl<C: Clock> Scheduler<C> {
             && self.settings.automatic_sync
             && matches!(
                 self.snapshot.phase,
-                Phase::Offline | Phase::ServerUnavailable
+                Phase::Offline | Phase::ServerSlow | Phase::ServerUnavailable
             )
         {
             self.snapshot.next_sync_ms = Some(now);
@@ -417,7 +419,7 @@ impl<C: Clock> Scheduler<C> {
                 self.snapshot.phase = Phase::SignInRequired;
                 self.snapshot.next_sync_ms = None;
             }
-            Outcome::Offline | Outcome::ServerUnavailable { .. } | Outcome::RecoverableError => {
+            Outcome::Offline | Outcome::ServerSlow | Outcome::ServerUnavailable { .. } | Outcome::RecoverableError => {
                 self.snapshot.retry_attempts = self.snapshot.retry_attempts.saturating_add(1);
                 let exponent = self.snapshot.retry_attempts.saturating_sub(1).min(5);
                 let backoff = (30_000i64 * (1 << exponent)).min(900_000);
@@ -438,6 +440,7 @@ impl<C: Clock> Scheduler<C> {
                     .then_some(now.saturating_add(delay.max(requested).max(30_000)));
                 self.snapshot.phase = match outcome {
                     Outcome::Offline => Phase::Offline,
+                    Outcome::ServerSlow => Phase::ServerSlow,
                     Outcome::ServerUnavailable { .. } => Phase::ServerUnavailable,
                     _ => Phase::RecoverableError,
                 };

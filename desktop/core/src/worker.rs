@@ -341,6 +341,7 @@ fn worker_loop<C: Clock + 'static>(shared: Arc<Shared<C>>, executor: Arc<dyn Exe
                 match error {
                     Error::Authentication | Error::CredentialMissing => Outcome::SignInRequired,
                     Error::Network => Outcome::Offline,
+                    Error::Timeout => Outcome::ServerSlow,
                     Error::ServiceUnavailable | Error::WorkshopUnavailable => Outcome::ServerUnavailable {
                         retry_after_ms: None,
                     },
