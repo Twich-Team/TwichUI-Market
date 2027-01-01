@@ -387,7 +387,7 @@ impl AuthorizationClient {
         let reply: BeginReply = response_json(self.http.post(self.server.join("api/v1/companion/authorizations").map_err(|_| Error::Invalid("endpoint"))?)
             .json(&serde_json::json!({"client_id":CLIENT_ID,"redirect_uri":callback.uri(),"state":proof.state,
                 "code_challenge":proof.challenge(),"code_challenge_method":"S256","device_name":device_name,"platform":"Windows","app_version":version}))
-            .send().map_err(|_| Error::Network)?)?;
+            .send().map_err(Error::request)?)?;
         let auth_url =
             Url::parse(&reply.authorization_url).map_err(|_| Error::Invalid("approval URL"))?;
         let expected = self
@@ -471,7 +471,7 @@ impl AuthorizationClient {
             )
             .bearer_auth(&session.access_token)
             .send()
-            .map_err(|_| Error::Network)?;
+            .map_err(Error::request)?;
         match response.status().as_u16() {
             204 | 401 => Ok(()),
             404 | 502 | 503 => Err(Error::ServiceUnavailable),
@@ -489,7 +489,7 @@ impl AuthorizationClient {
                 )
                 .form(fields)
                 .send()
-                .map_err(|_| Error::Network)?,
+                .map_err(Error::request)?,
         )?;
         if server_url(&reply.issuer)? != self.server
             || reply.token_type != "Bearer"
@@ -606,7 +606,7 @@ fn response_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T
     response
         .take(MAX_JSON + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::Network)?;
+        .map_err(Error::response_body)?;
     let parsed = if bytes.len() as u64 > MAX_JSON {
         Err(Error::Invalid("authorization response exceeds limit"))
     } else {

@@ -299,3 +299,12 @@ fn productive_summary_preparation_uses_existing_worker_without_error_backoff_or_
     assert_eq!(scheduler.snapshot().next_sync_ms,None);
     clock.advance(3_600_000);assert!(scheduler.poll().is_none());
 }
+
+#[test]
+fn a_slow_server_is_reported_as_slow_and_backs_off_like_offline() {
+    let mut scheduler = Scheduler::new(ManualClock::new(), connected(), true).unwrap();
+    let run = scheduler.poll().unwrap();
+    scheduler.finish(run.id, Outcome::ServerSlow);
+    assert_eq!(scheduler.snapshot().phase, Phase::ServerSlow);
+    assert_eq!(scheduler.wait_ms(), Some(30_000));
+}

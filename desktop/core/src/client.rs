@@ -8,6 +8,9 @@ use std::time::Duration;
 use url::Url;
 use zeroize::Zeroize;
 
+/// Whole-request limit. A busy Market server can need more than half a minute.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 pub fn server_url(value: &str) -> Result<Url> {
     let mut url = Url::parse(value).map_err(|_| Error::Invalid("server URL"))?;
     if !url.username().is_empty()
@@ -71,7 +74,7 @@ impl MarketClient {
         if let Some(id)=etag { request=request.header("If-None-Match",format!("\"{id}\"")); }
         let headers=crate::performance::measure(crate::performance::Stage::NetworkHeaders);
         crate::performance::add(crate::performance::Counter::HttpRequests,1);
-        let response=request.send().map_err(|_|Error::Network)?;drop(headers);
+        let response=request.send().map_err(Error::request)?;drop(headers);
         match response.status().as_u16() {
             304 if etag.is_some()=>return Ok(None),
             401|403=>return Err(Error::Authentication),
@@ -85,7 +88,7 @@ impl MarketClient {
         }
         if response.content_length().is_some_and(|n|n>maximum as u64) {return Err(Error::Invalid("summary response size"));}
         let transfer=crate::performance::measure(crate::performance::Stage::NetworkTransfer);
-        let mut bytes=Vec::new();response.take(maximum as u64+1).read_to_end(&mut bytes).map_err(|_|Error::Network)?;drop(transfer);crate::performance::add(crate::performance::Counter::ResponseBodyBytes,bytes.len() as u64);
+        let mut bytes=Vec::new();response.take(maximum as u64+1).read_to_end(&mut bytes).map_err(Error::response_body)?;drop(transfer);crate::performance::add(crate::performance::Counter::ResponseBodyBytes,bytes.len() as u64);
         if bytes.len()>maximum {return Err(Error::Invalid("summary response size"));}
         Ok(Some(bytes))
     }
@@ -117,7 +120,7 @@ impl MarketClient {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|_| Error::Network)?;
         Ok(Self {
@@ -148,7 +151,7 @@ impl MarketClient {
         let mut request=self.http.get(url).bearer_auth(&self.token);
         if crate::performance::request_timings() {request=request.header("X-Companion-Sync-Timing","1");}
         let response = request.send()
-            .map_err(|_| Error::Network)?;
+            .map_err(Error::request)?;
         drop(headers);
         if response.status().as_u16()==200 {crate::performance::server_timings(response.headers());}
         match response.status().as_u16() {
@@ -174,7 +177,7 @@ impl MarketClient {
         response
             .take(MAX_PAGE_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Error::Network)?;
+            .map_err(Error::response_body)?;
         drop(transfer);crate::performance::add(crate::performance::Counter::ResponseBodyBytes,bytes.len() as u64);
         if bytes.len() as u64 > MAX_PAGE_BYTES {
             return Err(Error::Invalid("response exceeds 2 MiB"));
@@ -259,7 +262,7 @@ impl MarketClient {
             .bearer_auth(&self.token)
             .json(&serde_json::json!({"market_id":market,"app_version":version}))
             .send()
-            .map_err(|_| Error::Network)?;
+            .map_err(Error::request)?;
         drop(headers);
         match response.status().as_u16() {
             204 => Ok(()),
@@ -348,12 +351,12 @@ impl MarketClient {
         let url=self.server.join(path).map_err(|_|Error::Invalid("bridge endpoint"))?;
         let headers=crate::performance::measure(crate::performance::Stage::NetworkHeaders);
         crate::performance::add(crate::performance::Counter::HttpRequests,1);
-        let response=self.http.get(url).query(query).bearer_auth(&self.token).send().map_err(|_|Error::Network)?;drop(headers);
+        let response=self.http.get(url).query(query).bearer_auth(&self.token).send().map_err(Error::request)?;drop(headers);
         let status=response.status().as_u16();
         match status {200|202=>{},401|403=>return Err(Error::Authentication),409=>return Err(Error::ResetRequired),
             429=>return Err(Error::RateLimited(60)),404|502|503=>return Err(Error::ServiceUnavailable),_=>return Err(Error::Network)}
         let transfer=crate::performance::measure(crate::performance::Stage::NetworkTransfer);
-        let mut bytes=Vec::new();response.take(maximum as u64+1).read_to_end(&mut bytes).map_err(|_|Error::Network)?;drop(transfer);crate::performance::add(crate::performance::Counter::ResponseBodyBytes,bytes.len() as u64);
+        let mut bytes=Vec::new();response.take(maximum as u64+1).read_to_end(&mut bytes).map_err(Error::response_body)?;drop(transfer);crate::performance::add(crate::performance::Counter::ResponseBodyBytes,bytes.len() as u64);
         if bytes.len()>maximum{return Err(Error::Invalid("bridge response size"))}Ok((status,bytes))
     }
 }

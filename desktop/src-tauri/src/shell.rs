@@ -21,6 +21,7 @@ fn label(phase: Phase) -> &'static str {
         Phase::Cancelling => "Cancelling",
         Phase::Paused => "Automatic sync paused",
         Phase::Offline => "Cannot reach server",
+        Phase::ServerSlow => "Server is slow",
         Phase::ServerUnavailable => "Server unavailable",
         Phase::SignInRequired => "Sign in again",
         Phase::RecoverableError => "Sync needs attention",
