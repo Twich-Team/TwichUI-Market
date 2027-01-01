@@ -106,7 +106,11 @@ mod request_error_tests {
         let slow = client().get(&url).send().unwrap_err();
         assert!(matches!(Error::request(slow), Error::Timeout));
         drop(listener);
-        let closed = client().get(&url).send().unwrap_err();
+        // Windows retries a refused connection for about two seconds, so allow the
+        // connection to fail on its own before any request limit is reached.
+        let closed = reqwest::blocking::Client::builder().no_proxy()
+            .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
+            .build().unwrap().get(&url).send().unwrap_err();
         assert!(matches!(Error::request(closed), Error::Network));
     }
 
