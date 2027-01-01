@@ -84,3 +84,13 @@ def test_bounded_page_keys_match_independent_union_across_variants_and_deletions
             for after in [(0,''),*expected,(2**31-1,'f'*64)]:
                 for limit in [1,2,50,100]:
                     assert [tuple(row) for row in page_keys(db,ids,after,limit)]==[key for key in expected if key>after][:limit+1]
+
+
+def test_page_batch_returns_only_the_requested_variants_inside_its_item_range(database):
+    with database.begin() as db:
+        observations,keys=fixture(db);head=observations[-1];generation=signature(db,head,head.id)
+        # Item 1 has two variants, and item 2 sits between items 1 and 3. Every
+        # unrequested neighbour is read by the range and must not be returned.
+        ordered=sorted(tuple(key) for key in keys)
+        page=[ordered[0],ordered[-1]]
+        assert compact_many(db,head,page,generation)=={key:compact(db,head,*key,head.id) for key in page}

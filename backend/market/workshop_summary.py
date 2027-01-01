@@ -37,6 +37,8 @@ MAX_PART = 128 * 1024
 MAX_TOTAL = 8 * 1024 * 1024
 MAX_MANIFEST = 64 * 1024
 MAX_RECORDS = 150_000
+VARIANT = re.compile('[0-9a-f]{64}')
+COPPER = re.compile('[1-9][0-9]{0,10}')
 COLUMNS = ['item_id', 'variant_key', 'state', 'recent_copper', 'market_value_copper',
            'minimum_copper', 'supply', 'age_seconds', 'confidence',
            'historical_value_copper', 'priced_days_14', 'priced_days_60', 'observed_days_60']
@@ -46,6 +48,15 @@ router = APIRouter(prefix='/api/v1/workshop')
 
 def canonical(value):
     return contract().canonical(value)
+
+
+def row_bytes(value):
+    """The contract's canonical bytes for rows whose types validate_row checks.
+
+    The contract serializer dumps every nested value while walking it to reject
+    floats, which costs tens of seconds of CPU over a whole market's rows.
+    """
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode()
 
 
 def digest(value):
@@ -71,12 +82,12 @@ def integer(value, low, high):
 def validate_row(row, bucket=None, version=1, observations=None):
     need(type(row) is list and len(row) == len(COLUMNS) + (version == 2), 'summary tuple shape')
     integer(row[0], 1, 2**31-1)
-    need(type(row[1]) is str and re.fullmatch('[0-9a-f]{64}', row[1]), 'exact upstream variant')
+    need(type(row[1]) is str and VARIANT.fullmatch(row[1]), 'exact upstream variant')
     if bucket is not None:
         need(row[0] % BUCKETS == bucket, 'summary route')
     integer(row[2], 0, 4)
     for price in (row[3], row[4], row[5], row[9]):
-        need(price is None or type(price) is str and re.fullmatch('[1-9][0-9]{0,10}', price)
+        need(price is None or type(price) is str and COPPER.fullmatch(price)
              and int(price) <= cp.MAX_COPPER, 'supported exact copper')
     if row[6] is not None:
         integer(row[6], 0, 2**53-1)
@@ -99,7 +110,7 @@ def validate_row(row, bucket=None, version=1, observations=None):
         for index, point in enumerate(row[13]):
             need(type(point) is list and len(point) == 4 and type(point[0]) is int and point[0] in (0, 1, 2, 3, 4), 'daily tuple')
             for price in point[1:3]:
-                need(price is None or type(price) is str and re.fullmatch('[1-9][0-9]{0,10}', price)
+                need(price is None or type(price) is str and COPPER.fullmatch(price)
                      and int(price) <= cp.MAX_COPPER, 'daily exact supported copper')
             if point[3] is not None: integer(point[3], 0, 2**53-1)
             if point[0] == 0: need(point[1] is not None and point[2] is not None and point[3] is not None and point[3] > 0, 'daily priced evidence')
@@ -167,7 +178,7 @@ def seal(metadata, rows, version=1):
         need(previous is None or previous < key, 'unique sorted exact identities')
         previous = key
         bucket = row[0] % BUCKETS
-        raw = canonical(row)
+        raw = row_bytes(row)
         sizes[bucket] += len(raw) + bool(parts[bucket])
         need(sizes[bucket] <= max_part, 'summary partition exceeds 128 KiB; no generation published')
         total += len(raw) + bool(parts[bucket])
@@ -208,7 +219,7 @@ def seal_split(metadata, rows):
     history, rich = seal(metadata, rows, 2)
     parts, descriptors, total = {}, [], 0
     for bucket, raw in rich.items():
-        current = canonical([row[:13] for row in json.loads(raw)])
+        current = row_bytes([row[:13] for row in json.loads(raw)])
         need(len(current) <= 1024 * 1024, 'current partition bound; no publication')
         total += len(current)
         need(total <= 32 * 1024 * 1024, 'current generation bound; no publication')
@@ -310,7 +321,7 @@ def build(db, market, preparation=None, version=1):
             record = bridge.assemble_record(key, values, current, daily, refs, cp.ALGORITHM, at, {o.id for o in daily} if version>=2 else set(), starts.get(key))
             row = project(record)
             if version>=2: row.append(project_daily(record))
-            raw = canonical(row).decode()
+            raw = row_bytes(row).decode()
             bucket = str(row[0] % BUCKETS)
             old = sizes.get(bucket, 2)
             sizes[bucket] = old + len(raw) + (old > 2)

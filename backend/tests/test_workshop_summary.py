@@ -359,3 +359,10 @@ def test_split_preparation_is_bounded_and_history_routes_keep_authentication(sou
     client.cookies.clear()
     client.headers.pop('Authorization')
     assert client.get(f"{path}/{h['generation_id']}/history/0").status_code == 401
+
+
+def test_row_bytes_match_the_frozen_contract_serializer():
+    from market import workshop_summary as summary
+    row=[1,'a'*64,0,'1',None,'99999999999',0,0,0,None,0,0,1,[[3,None,None,None],[0,'2','1',5]]]
+    assert summary.row_bytes(row)==summary.canonical(row)
+    assert summary.row_bytes([row[:13],row[:13]])==summary.canonical([row[:13],row[:13]])

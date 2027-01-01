@@ -82,11 +82,19 @@ def compact_many(db, observation, keys, generation):
     if generation is None:
         raise HTTPException(409,'Detailed sync history compacted; start a full synchronization')
     snapshots={snapshot_id for _,snapshot_id,_ in generation.daily}
-    rows=list(db.scalars(select(SnapshotStatistic).where(SnapshotStatistic.snapshot_id.in_(snapshots),
-        tuple_(SnapshotStatistic.item_id,SnapshotStatistic.variant_key).in_(keys))))
-    if any(row.algorithm!=ALGORITHM for row in rows):
+    # Bound by item so PostgreSQL reads each snapshot's slice of the primary key.
+    # Matching exact (item, variant) pairs made it read every retained row of each
+    # key through ix_snapshot_statistics_item_variant. A page's neighbours that
+    # fall inside the range are dropped here instead. Bounding on the integer
+    # alone keeps this independent of key order and text collation.
+    items=[item_id for item_id,_ in keys]
+    wanted=set(keys)
+    rows=db.scalars(select(SnapshotStatistic).where(SnapshotStatistic.snapshot_id.in_(snapshots),
+        SnapshotStatistic.item_id.between(min(items),max(items))))
+    statistics={(row.snapshot_id,row.item_id,row.variant_key):row for row in rows
+        if (row.item_id,row.variant_key) in wanted}
+    if any(row.algorithm!=ALGORITHM for row in statistics.values()):
         raise HTTPException(409,'Detailed sync history compacted; start a full synchronization')
-    statistics={(row.snapshot_id,row.item_id,row.variant_key):row for row in rows}
     result={}
     for key in keys:
         current=statistics.get((observation.snapshot_id,*key))
